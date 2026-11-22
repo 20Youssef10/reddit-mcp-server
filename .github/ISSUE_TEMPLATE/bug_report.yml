@@ -1,0 +1,96 @@
+name: Bug report
+description: Report a reproducible problem with reddit-mcp-server
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please **redact all secrets** before submitting:
+        client IDs/secrets, refresh/access tokens, keys, salts, principal IDs, and
+        any log or argument text that may contain them. Variable names and
+        non-sensitive values (for example which gates are enabled) are fine.
+        For vulnerabilities, do **not** use this public form — use the private
+        Security advisory channel described in SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: reddit-mcp-server version
+      description: Version from package.json / CHANGELOG.md, or the git commit.
+      placeholder: "1.1.0"
+    validations:
+      required: true
+  - type: input
+    id: node_version
+    attributes:
+      label: Node version
+      description: Output of `node -v` (Node 22 is expected per .nvmrc).
+      placeholder: "v22.x.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      description: Which MCP transport were you using?
+      options:
+        - stdio
+        - http
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      description: Client name/version and protocol era, if known.
+      placeholder: "e.g. MCP Inspector 2.16.0 (modern era)"
+    validations:
+      required: false
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Actual behaviour, including any error codes or envelopes.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, commands, or tool arguments that reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Redacted configuration
+      description: |
+        Environment variable names and non-sensitive values only (transport, which
+        gates are enabled, timeouts). Remove all credential, token, key, salt and
+        principal values.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (secrets removed)
+      description: |
+        Relevant stderr/log lines with tokens, secrets, account names, principal IDs
+        and user content removed. Mutating-tool audit lines may contain argument
+        text — scrub those too.
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: checks
+    attributes:
+      label: Local check results
+      description: Output of `npm run doctor`, `npm run check`, `npm run lint` and `npm test`, if relevant (redacted).
+    validations:
+      required: false

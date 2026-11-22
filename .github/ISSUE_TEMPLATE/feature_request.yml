@@ -1,0 +1,57 @@
+name: Feature request
+description: Propose a new tool or an improvement to reddit-mcp-server
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the proposal. Please do not include credentials, tokens, or
+        other secrets. New tools must be permitted by Reddit's Data API Terms and
+        will be reviewed against the security model in README.md / docs/architecture.md.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type of request
+      options:
+        - New tool
+        - Change to an existing tool
+        - Other improvement
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that is hard or impossible today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the tool name, inputs, output, and expected behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: endpoints
+    attributes:
+      label: Reddit APIs, scopes and safety notes
+      description: |
+        For a new tool: which Reddit endpoints would it call, which OAuth scopes
+        would it need, and is it read-only or mutating? Mutating tools must sit
+        behind an opt-in gate and high-risk actions require `confirm: true`.
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: textarea
+    id: terms
+    attributes:
+      label: Reddit terms check
+      description: Why this use is allowed by Reddit's Data API Terms / Responsible Builder Policy.
+    validations:
+      required: false

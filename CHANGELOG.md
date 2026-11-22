@@ -72,6 +72,21 @@ Source for this release: [20Youssef10/reddit-mcp-server](https://github.com/20Yo
   `npm run test:coverage -- --coverage.thresholds.lines=90 --coverage.thresholds.branches=85`
   was verified twice with exit 0.
 
+### Documentation
+- Added a [documentation index](docs/index.md) reading guide, a
+  [FAQ](docs/faq.md) derived from the design documents, and a source-grounded
+  [Troubleshooting](docs/troubleshooting.md) guide.
+- The README gained a compact table of contents, a "What this is — and what it
+  is not" section, an architecture-at-a-glance overview and a Community section
+  linking the Contributing, Code of Conduct, Security, Support and Governance
+  documents.
+- README npx guidance now names the scoped package
+  `@shinzero/reddit-mcp-server` (npm account `shinzero`) with an explicit
+  **"once published"** note and links the [publishing runbook](docs/publishing.md).
+  Releases use GitHub Actions OIDC trusted publishing — no npm automation token
+  or `NPM_TOKEN` secret is stored. npm setup is still pending; nothing has been
+  published and no npm release is claimed.
+
 ### Security & operations close-out (Stage 6)
 - **Secret redaction across log surfaces**: pino `REDACTION_PATHS` censor secret fields at the root and at depths 1 and 2, and `redactSecrets()` scrubs the serialized line (including free-form `msg` / `err.message` text). `tests/unit/logger-redaction.test.ts` greps captured stderr for zero occurrences of known secret values rather than only checking a single field. The process-entrypoint fatal path (`main().catch()` in `src/index.ts`) now also passes its final stderr message through `redactSecrets()` with literal env secrets, so redaction is complete on pino paths and that path; the previously tracked residual risk in `docs/architecture.md` is resolved.
 - **JWKS / OAuth discovery SSRF guard**: endpoints discovered from the AS are HTTPS-only, carry no credentials, are DNS-checked on every hop (loopback, private, link-local, cloud-metadata, CGNAT and IPv6 special ranges rejected), allow at most two redirects, a ≤64 KiB body and a 3 s deadline, and collapse every rejection into one secret-free `invalid_token` error. A pinned `MCP_OAUTH_JWKS_URL` is trusted configuration and skips discovery. Covered by `tests/unit/ssrf-policy.test.ts`.

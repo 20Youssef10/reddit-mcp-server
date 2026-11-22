@@ -2,7 +2,16 @@ name: Publish to npm
 
 # The ONLY workflow allowed to publish. Triggered by a published GitHub release
 # (after CI has verified the tagged commit), bound to the protected
-# `npm-publish` Environment and using OIDC provenance.
+# `npm-publish` Environment.
+#
+# Authentication is npm OIDC TRUSTED PUBLISHING — there is NO npm token and no
+# NPM_TOKEN secret. The npm CLI exchanges GitHub's OIDC id-token (minted via
+# `id-token: write` below) for a short-lived, workflow-scoped publish credential.
+# The npm trust configuration must name this exact repo/workflow/environment and
+# must have "Allow npm publish" enabled (see docs/publishing.md).
+# Provenance attestations are generated automatically by npm for OIDC publishes
+# from a public repo/public package, so no --provenance flag is needed.
+
 on:
   release:
     types: [published]
@@ -10,7 +19,7 @@ on:
 permissions:
   contents: read
   checks: read # required to gate publishing on CI check-run conclusions
-  id-token: write # required by npm --provenance
+  id-token: write # required by npm OIDC trusted publishing (and provenance)
 
 concurrency:
   group: npm-publish
@@ -49,11 +58,36 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
 
+      # Node 22 keeps the publish build identical to CI's verify build and to
+      # engines.node (>=22 <23). npm's latest major ships with Node 24 in the
+      # registry docs example, but we keep Node 22 and upgrade only the npm CLI.
+      # No package-manager cache: npm recommends a cold cache for release builds.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4 (v4.4.0)
         with:
-          node-version: 22
-          cache: npm
+          node-version: '22'
           registry-url: "https://registry.npmjs.org"
+
+      # Trusted publishing requires npm CLI >= 11.5.1 and Node >= 22.14.0.
+      # Pin the npm major to 11: `npm@latest` is currently 12.x, which requires
+      # Node ^22.22.2/^24.15.0 and is an unnecessary major bump here. npm 11
+      # (>=11.5.1) supports Node 22 and is the trusted-publishing line.
+      # Assert both before any registry operation so a downgraded runner fails
+      # closed instead of falling back to a missing/invalid OIDC exchange.
+      - name: Ensure OIDC trusted-publishing toolchain
+        run: |
+          set -euo pipefail
+          npm install -g npm@11
+          node_version="$(node --version)"; node_version="${node_version#v}"
+          npm_version="$(npm --version)"
+          echo "Release toolchain: Node $node_version / npm $npm_version"
+          if [[ "$(printf '%s\n' 22.14.0 "$node_version" | sort -V | head -n1)" != "22.14.0" ]]; then
+            echo "::error::Node >= 22.14.0 required for npm trusted publishing (got $node_version)"
+            exit 1
+          fi
+          if [[ "$(printf '%s\n' 11.5.1 "$npm_version" | sort -V | head -n1)" != "11.5.1" ]]; then
+            echo "::error::npm >= 11.5.1 required for npm trusted publishing (got $npm_version)"
+            exit 1
+          fi
 
       - name: Install
         run: npm ci
@@ -68,7 +102,8 @@ jobs:
       - name: Test (prepublishOnly also gates a manual publish)
         run: npm test
 
-      - name: Publish with provenance
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # No token: npm detects GitHub Actions OIDC via id-token: write and
+      # exchanges it for a short-lived publish credential. --access public is
+      # required for a scoped package's first publish; provenance is automatic.
+      - name: Publish with OIDC trusted publishing
+        run: npm publish --access public

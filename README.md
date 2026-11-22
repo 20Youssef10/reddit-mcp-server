@@ -11,7 +11,36 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit �
 - **Two transports**: local-first stdio for Claude Desktop / Claude Code / any MCP host, plus a stateless remote Streamable HTTP / OAuth 2.1 resource-server mode for team use
 - **5 runtime dependencies**: the MCP SDK, Zod, pino, `@modelcontextprotocol/node`, and `jose`
 
-> **Platform warning (read this first).** Reddit is retiring the public Data API: new access requests closed 2026-10-31, unregistered apps start losing access **2027-01-12**, and all remaining public Data API access ends **March 2027**. This server is built on that API. Confirm your Reddit app is registered under the Responsible Builder Policy process before relying on it. The architecture isolates Reddit behind a swappable port/adapter so the data source can be replaced when that happens (see `docs/architecture.md`).
+> **Platform warning (read this first).** Reddit is retiring the public Data API: new access requests closed 2026-10-31, unregistered apps start losing access **2027-01-12**, and all remaining public Data API access ends **March 2027**. This server is built on that API. Confirm your Reddit app is registered under the Responsible Builder Policy process before relying on it. The architecture isolates Reddit behind a swappable port/adapter so the data source can be replaced when that happens (see [docs/architecture.md](docs/architecture.md)).
+
+## Contents
+
+- [What this is — and what it is not](#what-this-is--and-what-it-is-not)
+- [Prerequisites](#prerequisites)
+- [Quick start](#quick-start)
+- [Architecture at a glance](#architecture-at-a-glance)
+- [Remote / HTTP deployment (Stage 6)](#remote--http-deployment-stage-6)
+- [Security model](#security-model)
+- [Tool catalogue (39)](#tool-catalogue-39)
+- [Configuration](#configuration)
+- [Login flow](#login-flow)
+- [Development](#development)
+- [Documentation](#documentation)
+- [Community](#community)
+- [License](#license)
+
+## What this is — and what it is not
+
+**This is** a [Model Context Protocol](https://modelcontextprotocol.io) server that exposes a curated, **read-only-by-default** set of Reddit tools to an AI assistant. Local stdio is the default and only zero-config transport; an opt-in stateless Streamable HTTP / OAuth 2.1 resource-server mode supports multiple users. Every mutating domain — write, interactions, messages, moderation — sits behind a feature gate that is **off by default**, and gated tools are hidden from `tools/list` until you enable them and re-authorise with the required scopes.
+
+**This is not:**
+
+- **A Reddit client or app.** It has no UI, feed reader or background polling; it answers discrete tool calls from an MCP host. It is not a general-purpose Reddit automation proxy.
+- **An anonymous public API.** Every Reddit call uses a registered Reddit app's credentials; user-scoped reads and all mutations require the authorisation-code `login` flow. In HTTP mode, `/mcp` additionally requires a JWT from **your** OIDC authorization server — Reddit's opaque tokens are never MCP bearer tokens.
+- **Licensed for commercial use.** No AI training, no data resale, and no commercial use without Reddit's written approval (Data API Terms). Automated voting and messaging in particular sit at the edge of the Responsible Builder Policy; keep those gates off unless you need them.
+- **A long-term fixture on today's Reddit API.** The Data API is being retired (see the warning above). The port/adapter boundary is the migration seam — see [Architecture at a glance](#architecture-at-a-glance).
+
+For answers to common "why" questions, see the [FAQ](docs/faq.md); for operational problems, see [Troubleshooting](docs/troubleshooting.md).
 
 ## Prerequisites
 
@@ -29,9 +58,21 @@ npm run build
 npm test          # 598 tests across 46 files; add -- --coverage for the coverage report
 ```
 
-The binary is named `reddit-mcp-server`, so the intended npm invocation is
-`npx reddit-mcp-server` if this project is published. The npm name is currently
-held by a different package, so use the source install above; no npm release is
+The binary is named `reddit-mcp-server`, but the **unscoped** npm name is taken
+by a different project. This project's scoped name is
+`@shinzero/reddit-mcp-server` (owned by the `shinzero` npm account; the GitHub
+repository remains [20Youssef10/reddit-mcp-server](https://github.com/20Youssef10/reddit-mcp-server)):
+
+```bash
+npx -y @shinzero/reddit-mcp-server    # (once published)
+```
+
+**Not published yet.** The scoped package is not on the npm registry as of
+v1.1.0, and npm publishing setup is still pending. Releases are intended to use
+**GitHub Actions OIDC trusted publishing** — no npm automation token or
+`NPM_TOKEN` environment secret is stored. The command above works only once a
+release is published; see [docs/publishing.md](docs/publishing.md) for the
+operator runbook. Until then, use the source install above. No npm release is
 claimed here. The stdio quick start below is unchanged.
 
 Configure credentials (from https://www.reddit.com/prefs/apps):
@@ -63,6 +104,26 @@ Run it from an MCP host, e.g. Claude Desktop `claude_desktop_config.json`:
 ```
 
 Without credentials the server still starts and lists its read tools; every call returns a clear configuration error (never a crash).
+
+## Architecture at a glance
+
+A thin protocol layer sits over a narrow `RedditDataPort`: tools and services never touch REST details, so the Reddit data source can be swapped when the Data API retires. Both transports serve the **same** 39-tool registry — local stdio (default) and stateless HTTP with an OAuth 2.1 resource server — without changing tool contracts.
+
+```
+MCP host ──stdio / Streamable HTTP──▶ McpServer → 39-tool registry → services
+                                                    (gates, scopes, budgets,
+                                                     safeguards, audit, cache)
+                                                         │
+                                                         ▼
+                                  RedditDataPort → RedditApiAdapter → RestClient
+                                                              → Reddit Data API
+```
+
+- **Tool registry** — profile + gate + auth + scope filtering, one envelope seam for every result, and a typed, secret-free error taxonomy.
+- **Services** — budgets, NSFW policy, write safeguards, response cache and JSONL audit; all principal-scoped in HTTP mode.
+- **Port/adapter** — all Reddit endpoint knowledge lives in `src/reddit/adapter.ts`; auth endpoints are hard-coded constants (anti-spoofing).
+
+Full design, decisions, protocol-era compatibility, Stage 6 details and deferred items: [docs/architecture.md](docs/architecture.md). The SDK/Reddit evidence behind the HTTP design: [docs/stage6-spike.md](docs/stage6-spike.md). For a guided reading order, start at [docs/index.md](docs/index.md).
 
 ## Remote / HTTP deployment (Stage 6)
 
@@ -231,15 +292,32 @@ Test architecture (see `docs/architecture.md`): fixtures replay Reddit's wire fo
 
 ## Documentation
 
+Start with the [documentation index](docs/index.md) for a guided reading order.
+
+- [docs/index.md](docs/index.md) — reading guide: getting started, architecture, tools, operations, security, community
+- [docs/faq.md](docs/faq.md) — concise answers to the recurring "why" questions behind the design
+- [docs/troubleshooting.md](docs/troubleshooting.md) — startup, auth, rate-limit, cache, safeguard and HTTP-deployment problems
 - [docs/research-and-plan.md](docs/research-and-plan.md) — the full research & planning report this implementation follows
 - [docs/architecture.md](docs/architecture.md) — architecture, design decisions, deviations, Stage 6 (HTTP) implementation
 - [docs/stage6-spike.md](docs/stage6-spike.md) — SDK/Reddit verification spike behind the Stage 6 design (corrected C1/C2/C3 verdicts)
+- [docs/tools.md](docs/tools.md) — generated tool reference (regenerate with `npm run docs:tools`; do not hand-edit)
 - [docs/scope-matrix.md](docs/scope-matrix.md) — tool→scope mapping (source-derived; live probe pending)
 - [docs/runbooks/token-revocation.md](docs/runbooks/token-revocation.md) — routine rotation & suspected-compromise procedures
 - [docs/runbooks/stage6-key-rotation.md](docs/runbooks/stage6-key-rotation.md) — token-store KEK, Reddit client-secret and authorization-server key rotation, with rollback
 - [docs/runbooks/stage6-user-unlink.md](docs/runbooks/stage6-user-unlink.md) — unlink a principal, verify local deletion, interpret `needsRelink` and audit attribution
 - [docs/runbooks/stage6-reddit-outage.md](docs/runbooks/stage6-reddit-outage.md) — readiness, circuit breaker, 429 handling and fail-open boundaries during an upstream incident
+- [docs/publishing.md](docs/publishing.md) — npm publication runbook for the scoped package via GitHub Actions OIDC trusted publishing (npm setup still pending; nothing published yet)
 - [CHANGELOG.md](CHANGELOG.md)
+
+## Community
+
+- [Contributing](CONTRIBUTING.md) — development setup, local checks, PR workflow and how to propose a new tool
+- [Code of Conduct](CODE_OF_CONDUCT.md) — Contributor Covenant, standards and enforcement
+- [Security policy](SECURITY.md) — supported versions, responsible disclosure and accepted residual risks
+- [Support](SUPPORT.md) — where to get help and what to include in a request
+- [Governance](GOVERNANCE.md) — maintainer model, decision-making and release process
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and report security issues privately as described in [SECURITY.md](SECURITY.md) — never in a public issue.
 
 ## License
 
