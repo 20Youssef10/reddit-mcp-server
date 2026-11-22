@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Test coverage
+coverage/
+
+# Environment / secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Local auth material written by `reddit-mcp-cli login` (0600 token file)
+*.auth.json
+auth.json
+
+# Logs
+*.log
+
+# OS
+.DS_Store

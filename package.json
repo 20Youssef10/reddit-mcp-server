@@ -1,0 +1,46 @@
+{
+  "name": "reddit-mcp-server",
+  "version": "1.0.0",
+  "description": "Model Context Protocol server for Reddit \u2014 read, write, interaction and moderation tools, built on the official TypeScript SDK (MCP 2026-07-28 era).",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "reddit-mcp-server": "dist/index.js",
+    "reddit-mcp-cli": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:live": "REDDIT_LIVE_TESTS=1 vitest run tests/live",
+    "start": "node dist/index.js",
+    "login": "node dist/cli.js login",
+    "doctor": "node dist/cli.js doctor",
+    "logout": "node dist/cli.js logout",
+    "inspect": "npx -y @modelcontextprotocol/inspector --cli node dist/index.js --protocol-era modern --method tools/list",
+    "docs:tools": "node scripts/generate-tool-docs.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "^24.19.2",
+    "@vitest/coverage-v8": "^5.1.1",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1"
+  }
+}

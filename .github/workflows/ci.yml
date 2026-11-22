@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Audit dependencies (fail on high advisories)
+        run: npm audit --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run check
+
+      - name: Build
+        run: npm run build
+
+      - name: Test with coverage gates (>=90% lines, >=85% branches)
+        run: npm run test:coverage -- --coverage.thresholds.lines=90 --coverage.thresholds.branches=85
+
+      - name: MCP Inspector conformance (tools/list, modern era)
+        run: npm run inspect
+
+      - name: Inspector conformance (representative tools/call, no credentials)
+        run: npx -y @modelcontextprotocol/inspector --cli node dist/index.js --protocol-era modern --method tools/call --tool-name reddit_get_subreddit --tool-arg subreddit=announcements
+        continue-on-error: false
+
+  live-smoke:
+    # Opt-in scheduled/pre-release job: real API round-trips against the
+    # stakeholder account + private test subreddit (secrets from the CI vault).
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:live
+        env:
+          REDDIT_LIVE_TESTS: "1"
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
+          REDDIT_TEST_SUBREDDIT: ${{ secrets.REDDIT_TEST_SUBREDDIT }}
