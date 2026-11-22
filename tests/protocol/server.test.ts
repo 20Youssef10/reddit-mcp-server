@@ -24,7 +24,9 @@ import {
   postFixture,
   postListing,
   listingFixture,
+  moreChildrenResponse,
   threadFixture,
+  threadWithMoreFixture,
   tokenResponseFixture,
   rtJsonOk,
 } from "../fixtures/reddit.js";
@@ -48,6 +50,7 @@ async function startServer(options: {
   const dir = mkdtempSync(path.join(os.tmpdir(), "protocol-test-"));
   const authPath = path.join(dir, "auth.json");
   const auditPath = path.join(dir, "audit.jsonl");
+  const safeguardPath = path.join(dir, "safeguards.json");
   const credentialEnv =
     options.withCredentials === false
       ? {}
@@ -57,6 +60,7 @@ async function startServer(options: {
       ...credentialEnv,
       REDDIT_AUTH_FILE: authPath,
       REDDIT_AUDIT_LOG: auditPath,
+      REDDIT_SAFEGUARD_FILE: safeguardPath,
       ...options.env,
     },
     { authFilePath: authPath, auditLogPath: auditPath },
@@ -354,6 +358,59 @@ describe("protocol: tools/call happy paths (FR-06, FR-08, FR-09)", () => {
   });
 });
 
+describe("protocol: user-scoped cache invalidation (H1)", () => {
+  it("a successful subscribe re-fetches cached subscriptions immediately; a failed mutation does not", async () => {
+    let subscriptionFetches = 0;
+    let subscribeFails = false;
+    await withServer(
+      {
+        env: { REDDIT_ENABLE_INTERACTIONS: "true", REDDIT_REFRESH_TOKEN: "user-refresh" },
+        routes: [
+          {
+            method: "GET",
+            match: "/subreddits/mine/subscriber",
+            respond: () => {
+              subscriptionFetches += 1;
+              return {
+                status: 200,
+                body: {
+                  kind: "Listing",
+                  data: { after: null, children: [{ kind: "t5", data: { display_name: "test" } }] },
+                },
+              };
+            },
+          },
+          {
+            method: "POST",
+            match: "/api/subscribe",
+            respond: () =>
+              subscribeFails
+                ? { status: 200, body: { json: { errors: [["DENIED", "rejected", ""]] } } }
+                : { status: 200, body: rtJsonOk({}) },
+          },
+        ],
+      },
+      async ({ client }) => {
+        const read = () => client.callTool({ name: "reddit_get_my_subscriptions", arguments: {} });
+        expect((await read()).isError).toBeFalsy();
+        expect((await read()).isError).toBeFalsy();
+        expect(subscriptionFetches).toBe(1); // served from cache well inside the 30s TTL
+
+        const ok = await client.callTool({ name: "reddit_subscribe", arguments: { subreddit: "fresh" } });
+        expect(ok.isError).toBeFalsy();
+        expect((await read()).isError).toBeFalsy();
+        expect(subscriptionFetches).toBe(2); // fresh read immediately after the write
+
+        subscribeFails = true;
+        const failed = await client.callTool({ name: "reddit_subscribe", arguments: { subreddit: "nope" } });
+        expect(failed.isError).toBe(true);
+        expect((await read()).isError).toBeFalsy();
+        expect(subscriptionFetches).toBe(2); // failed mutation did not invalidate
+      },
+    );
+  });
+});
+
 describe("protocol: safety behaviours (FR-10, FR-14, AC-6)", () => {
   it("safeguard cap trips produce clean isError results, not crashes", async () => {
     await withServer(
@@ -520,6 +577,47 @@ describe("protocol: gateway/error taxonomy over the wire (§10.6)", () => {
     );
   });
 
+  const gated403Cases: Array<{
+    name: string;
+    path: string;
+    gateEnv: string;
+    args: Record<string, unknown>;
+    scope: string;
+    gate: string;
+  }> = [
+    { name: "reddit_subscribe", path: "/api/subscribe", gateEnv: "REDDIT_ENABLE_INTERACTIONS", args: { subreddit: "test" }, scope: "subscribe", gate: "interactions" },
+    { name: "reddit_vote", path: "/api/vote", gateEnv: "REDDIT_ENABLE_INTERACTIONS", args: { thing_id: "t3_abc123", direction: "up", confirm: true }, scope: "vote", gate: "interactions" },
+    { name: "reddit_save", path: "/api/save", gateEnv: "REDDIT_ENABLE_INTERACTIONS", args: { thing_id: "t3_abc123" }, scope: "save", gate: "interactions" },
+    { name: "reddit_submit_post", path: "/api/submit", gateEnv: "REDDIT_ENABLE_WRITE", args: { subreddit: "test", title: "hi", kind: "self", text: "body" }, scope: "submit", gate: "write" },
+    { name: "reddit_edit_content", path: "/api/editusertext", gateEnv: "REDDIT_ENABLE_WRITE", args: { thing_id: "t3_abc123", text: "body" }, scope: "edit", gate: "write" },
+    { name: "reddit_send_message", path: "/api/compose", gateEnv: "REDDIT_ENABLE_MESSAGES", args: { to: "friend", subject: "hi", text: "body", confirm: true }, scope: "privatemessages", gate: "messages" },
+    { name: "reddit_mod_approve", path: "/api/approve", gateEnv: "REDDIT_ENABLE_MOD", args: { thing_id: "t3_abc123" }, scope: "modposts", gate: "mod" },
+  ];
+
+  for (const testCase of gated403Cases) {
+    it(`403 for ${testCase.name} returns SCOPE_MISSING with scope + ${testCase.gate} gate guidance`, async () => {
+      await withServer(
+        {
+          env: { [testCase.gateEnv]: "true", REDDIT_REFRESH_TOKEN: "user-refresh" },
+          routes: [
+            { method: "POST", match: testCase.path, status: 403, body: {} },
+            { method: "GET", match: testCase.path, status: 403, body: {} },
+          ],
+        },
+        async ({ client }) => {
+          const result = await client.callTool({ name: testCase.name, arguments: testCase.args });
+          expect(result.isError).toBe(true);
+          const text = (result.content[0] as { text: string }).text;
+          expect(text).toContain("SCOPE_MISSING");
+          expect(text).toContain(testCase.scope);
+          expect(text).toContain(`Enable the ${testCase.gate} gate and re-login with the expanded scope set.`);
+          expect(text).not.toContain("2027-01-12");
+          expect(text).not.toContain("secret");
+        },
+      );
+    });
+  }
+
   it("invalid enum input is a validation error result (SDK behaviour documented)", async () => {
     await withServer({ routes: [] }, async ({ client }) => {
       const result = await client.callTool({
@@ -529,5 +627,166 @@ describe("protocol: gateway/error taxonomy over the wire (§10.6)", () => {
       expect(result.isError).toBe(true);
       expect((result.content[0] as { text: string }).text.length).toBeGreaterThan(10);
     });
+  });
+});
+
+describe("protocol: error envelopes (H5) and typed cursors (H6)", () => {
+  function metaOf(result: unknown): Record<string, unknown> | undefined {
+    return (result as { _meta?: { "reddit.error"?: Record<string, unknown> } })._meta?.["reddit.error"];
+  }
+
+  it("runtime errors carry taxonomy codes and secret-free metadata; bad cursors are VALIDATION", async () => {
+    await withServer(
+      {
+        env: { REDDIT_ENABLE_INTERACTIONS: "true", REDDIT_REFRESH_TOKEN: "user-refresh" },
+        routes: [
+          { method: "GET", match: "/r/locked/about", status: 403, body: {} },
+          { method: "POST", match: "/api/subscribe", status: 403, body: {} },
+          { method: "GET", match: "/r/test/hot", status: 200, body: postListing([]) },
+        ],
+      },
+      async ({ client }) => {
+        const am = metaOf(
+          await client.callTool({ name: "reddit_get_subreddit", arguments: { subreddit: "locked" } }),
+        );
+        expect(am?.code).toBe("ACCESS_DENIED");
+        expect(JSON.stringify(am)).not.toMatch(/secret|token|password/i);
+
+        const sm = metaOf(
+          await client.callTool({ name: "reddit_subscribe", arguments: { subreddit: "test" } }),
+        );
+        expect(sm?.code).toBe("SCOPE_MISSING");
+        expect(sm?.scope).toBe("subscribe");
+        expect(sm?.gate).toBe("interactions");
+        expect(sm?.requiredScopes).toContain("subscribe");
+
+        const cursor = await client.callTool({
+          name: "reddit_list_posts",
+          arguments: { subreddit: "test", cursor: "garbage" },
+        });
+        expect(cursor.isError).toBe(true);
+        const text = (cursor.content[0] as { text: string }).text;
+        expect(text).toContain("VALIDATION");
+        expect(text).toContain("Re-run the listing without a cursor");
+        expect(text).not.toMatch(/at \S+ \(/); // no stack trace
+        expect(metaOf(cursor)?.code).toBe("VALIDATION");
+      },
+    );
+  });
+});
+
+describe("protocol: dynamic discovery instructions (H7)", () => {
+  it("read-only config states profile, gated-off tools and how to expose more", async () => {
+    await withServer({ routes: [], withCredentials: false }, async ({ client }) => {
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).toContain("profile: full");
+      expect(instructions).toContain("Gates disabled: write, interactions, messages, mod");
+      expect(instructions).toContain("REDDIT_ENABLE_WRITE=true");
+      expect(instructions).toContain("npm run login");
+      expect(instructions).toContain("Granted scope info: unknown");
+      expect(instructions).not.toContain("secret");
+    });
+  });
+
+  it("all-gates config reflects enabled gates and an authorised session", async () => {
+    await withServer(
+      {
+        env: {
+          REDDIT_ENABLE_WRITE: "true",
+          REDDIT_ENABLE_INTERACTIONS: "true",
+          REDDIT_ENABLE_MESSAGES: "true",
+          REDDIT_ENABLE_MOD: "true",
+          REDDIT_REFRESH_TOKEN: "user-refresh",
+        },
+        routes: [],
+      },
+      async ({ client }) => {
+        const instructions = client.getInstructions() ?? "";
+        expect(instructions).toContain("Gates enabled: write, interactions, messages, mod");
+        expect(instructions).toContain("Gates disabled: none");
+        expect(instructions).toContain("Authorised user token: available");
+        expect(instructions).not.toContain("npm run login");
+      },
+    );
+  });
+});
+
+describe("protocol: deep comment loading (C2)", () => {
+  it("load_more loads capped children and exposes an opaque continuation; NSFW stays withheld", async () => {
+    const post = postFixture({ id: "post1", over_18: true });
+    const hidden = Array.from({ length: 70 }, (_unused, i) => `deep${i.toString(36).padStart(3, "0")}`);
+    await withServer(
+      {
+        routes: [
+          {
+            method: "GET",
+            match: "/r/all/comments/post1",
+            status: 200,
+            body: threadWithMoreFixture(post, { moreIds: hidden, parentId: post.name }),
+          },
+          {
+            method: "POST",
+            match: "/api/morechildren",
+            respond: (request) => {
+              const requested = (new URLSearchParams(request.body ?? "").get("children") ?? "")
+                .split(",")
+                .filter(Boolean);
+              return { status: 200, body: moreChildrenResponse(requested, post.name) };
+            },
+          },
+        ],
+      },
+      async ({ client, mock }) => {
+        const first = await client.callTool({
+          name: "reddit_get_comments",
+          arguments: { post_id: "post1", load_more: true },
+        });
+        expect(first.isError).toBeFalsy();
+        const text = (first.content[0] as { text: string }).text;
+        expect(text).toContain("Loaded 60 more comments");
+        expect(text).toContain("load 10 more comments");
+        const structured = first.structuredContent as Record<string, unknown>;
+        expect(structured.nsfwWithheld).toBe(true);
+        expect(structured.moreChildrenCount).toBe(10);
+        const token = structured.moreChildren as string;
+        expect(token).toBeDefined();
+        expect(token).not.toContain("deep");
+        expect(mock.calls.filter((c) => c.url.includes("/api/morechildren"))).toHaveLength(3);
+
+        const second = await client.callTool({
+          name: "reddit_get_comments",
+          arguments: { post_id: "post1", more_children: token },
+        });
+        expect(second.isError).toBeFalsy();
+        const secondText = (second.content[0] as { text: string }).text;
+        expect(secondText).toContain("Loaded 10 more comments");
+        expect((second.structuredContent as Record<string, unknown>).moreChildren).toBeUndefined();
+        expect((second.structuredContent as Record<string, unknown>).nsfwWithheld).toBe(true);
+        expect(mock.calls.filter((c) => c.url.includes("/api/morechildren"))).toHaveLength(4);
+      },
+    );
+  });
+});
+
+describe("protocol: honest modmail cursor (V2)", () => {
+  it("forwards the cursor as after=t2_abc and invents no nextCursor", async () => {
+    await withServer(
+      {
+        env: { REDDIT_ENABLE_MOD: "true", REDDIT_REFRESH_TOKEN: "user-refresh" },
+        routes: [
+          { method: "GET", match: "/api/mod/conversations", status: 200, body: { conversations: {}, messages: {} } },
+        ],
+      },
+      async ({ client, mock }) => {
+        const result = await client.callTool({
+          name: "reddit_mod_modmail_list",
+          arguments: { subreddit: "test", cursor: "t2_abc" },
+        });
+        expect(result.isError).toBeFalsy();
+        const call = mock.calls.find((c) => c.url.includes("/api/mod/conversations"));
+        expect(call?.url).toContain("after=t2_abc");
+        expect(result.structuredContent).not.toHaveProperty("nextCursor");
+      },
+    );
   });
 });

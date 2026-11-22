@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool } from "../define.js";
 import { BodyTextSchema, ThingIdSchema } from "../../util/validation.js";
 
 /** FR-03: comment on a post or reply to a comment (Appendix A.2; cap: 30/hour). */
@@ -14,7 +14,7 @@ export const submitCommentTool = defineTool({
   requiresUserAuth: true,
   requiredScopes: ["submit"],
   profile: "standard",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  annotations: annotationsFor("create"),
   inputSchema: z.object({
     parent_id: ThingIdSchema.describe("Post or comment fullname to reply to (t3_... or t1_...)"),
     text: BodyTextSchema.describe("Comment body (Markdown)"),

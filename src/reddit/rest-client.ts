@@ -43,6 +43,10 @@ interface RequestInput {
   cacheClass: CacheClass;
   /** Scope implicated when a 403 arrives (for SCOPE_MISSING mapping). */
   scopeOnDeny?: string;
+  /** Gate the calling tool belongs to (actionable guidance on SCOPE_MISSING). */
+  gate?: string;
+  /** All scopes the calling tool requires (carried into the error context). */
+  requiredScopes?: readonly string[];
 }
 
 const MAX_ATTEMPTS = 3;
@@ -163,13 +167,29 @@ export class RestClient {
           attempt += 1;
           continue;
         }
-        throw errorFromStatus(response.status, { method: input.method, path: input.path, scope: input.scopeOnDeny }, retryAfterMs);
+        throw errorFromStatus(
+          response.status,
+          {
+            method: input.method,
+            path: input.path,
+            scope: input.scopeOnDeny,
+            gate: input.gate,
+            requiredScopes: input.requiredScopes,
+          },
+          retryAfterMs,
+        );
       }
 
       if (!response.ok) {
         // Non-retryable error status: classify without leaking the body.
         if (response.status === 403 && input.scopeOnDeny) {
-          throw errorFromStatus(403, { method: input.method, path: input.path, scope: input.scopeOnDeny });
+          throw errorFromStatus(403, {
+            method: input.method,
+            path: input.path,
+            scope: input.scopeOnDeny,
+            gate: input.gate,
+            requiredScopes: input.requiredScopes,
+          });
         }
         throw errorFromStatus(response.status, { method: input.method, path: input.path });
       }

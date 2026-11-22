@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool, HUMAN_CONFIRMATION_NOTE } from "../define.js";
 import { ThingIdSchema } from "../../util/validation.js";
 
 /** FR-05: remove (optionally as spam) (Appendix A.4, DE annotation). */
@@ -8,13 +8,14 @@ export const modRemoveTool = defineTool({
   title: "Remove content",
   description:
     "Removes a post or comment in a subreddit the authorised user moderates. With spam=true the content is " +
-    "also flagged as spam. Removal is publicly visible and reversible only by re-approving. Audit-logged.",
+    "also flagged as spam. Removal is publicly visible and reversible only by re-approving. Audit-logged. " +
+    HUMAN_CONFIRMATION_NOTE,
   domain: "moderation",
   gate: "mod",
   requiresUserAuth: true,
   requiredScopes: ["modposts"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  annotations: annotationsFor("remove"),
   inputSchema: z.object({
     thing_id: ThingIdSchema.describe("Fullname of the post/comment to remove"),
     spam: z.boolean().optional().describe("Also flag the content as spam (default false)"),

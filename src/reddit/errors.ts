@@ -10,13 +10,30 @@ export type RedditErrorCode =
   | "CONFIG_MISSING"
   | "AUTH_REQUIRED"
   | "AUTH_FAILED"
+  | "GATE_DISABLED"
   | "SCOPE_MISSING"
   | "ACCESS_DENIED"
   | "NOT_FOUND"
   | "VALIDATION"
   | "RATE_LIMITED"
   | "UNAVAILABLE"
-  | "PROTOCOL";
+  | "PROTOCOL"
+  | "INTERNAL";
+
+/**
+ * Machine-readable, secret-free error envelope attached to tool results as
+ * `_meta["reddit.error"]` (H5). The human-readable `content` text is kept
+ * unchanged; this view is additive and never contains Reddit bodies, tokens
+ * or stack traces.
+ */
+export interface RedditErrorMetadata {
+  code: RedditErrorCode;
+  scope?: string;
+  gate?: string;
+  requiredScopes?: readonly string[];
+  retryAfterMs?: number;
+  hint?: string;
+}
 
 export interface RedditErrorOptions {
   code: RedditErrorCode;
@@ -27,10 +44,14 @@ export interface RedditErrorOptions {
   scope?: string;
   /** Gate that must be enabled, for SCOPE_MISSING / AUTH_REQUIRED guidance. */
   gate?: string;
+  /** All OAuth scopes the tool needs, for SCOPE_MISSING guidance. */
+  requiredScopes?: readonly string[];
   /** Suggested retry delay in milliseconds, for RATE_LIMITED / UNAVAILABLE. */
   retryAfterMs?: number;
   /** Reddit RtJson field errors, for VALIDATION. */
   fieldErrors?: string[];
+  /** Curated, actionable next step (never a raw error body). */
+  hint?: string;
 }
 
 export class RedditError extends Error {
@@ -38,8 +59,10 @@ export class RedditError extends Error {
   readonly status?: number;
   readonly scope?: string;
   readonly gate?: string;
+  readonly requiredScopes?: readonly string[];
   readonly retryAfterMs?: number;
   readonly fieldErrors?: string[];
+  readonly hint?: string;
 
   constructor(options: RedditErrorOptions) {
     super(options.message);
@@ -48,8 +71,26 @@ export class RedditError extends Error {
     this.status = options.status;
     this.scope = options.scope;
     this.gate = options.gate;
+    this.requiredScopes = options.requiredScopes;
     this.retryAfterMs = options.retryAfterMs;
     this.fieldErrors = options.fieldErrors;
+    this.hint = options.hint;
+  }
+
+  /** Stable taxonomy code for the machine-readable error envelope. */
+  toErrorCode(): RedditErrorCode {
+    return this.code;
+  }
+
+  /** Secret-free machine-readable view for `_meta["reddit.error"]`. */
+  toMetadata(): RedditErrorMetadata {
+    const metadata: RedditErrorMetadata = { code: this.code };
+    if (this.scope !== undefined) metadata.scope = this.scope;
+    if (this.gate !== undefined) metadata.gate = this.gate;
+    if (this.requiredScopes !== undefined) metadata.requiredScopes = [...this.requiredScopes];
+    if (this.retryAfterMs !== undefined) metadata.retryAfterMs = this.retryAfterMs;
+    if (this.hint !== undefined) metadata.hint = this.hint;
+    return metadata;
   }
 
   /** Stable, secret-free, human-readable rendering for tool results. */
@@ -64,9 +105,11 @@ export class RedditError extends Error {
     if (this.retryAfterMs !== undefined && this.retryAfterMs > 0) {
       parts.push(`Retry after ~${Math.ceil(this.retryAfterMs / 1000)}s.`);
     }
-    if (this.fieldErrors && this.fieldErrors.length > 0) {
-      parts.push(`Reddit field errors: ${this.fieldErrors.join("; ")}.`);
-    }
+    // F-05: fieldErrors are deliberately NOT rendered here. Reddit builds them
+    // from response bodies and can echo attacker-submitted text, which would
+    // inject untrusted content into the error channel. They stay available to
+    // server-side logs/tests via the `fieldErrors` property only; `_meta` never
+    // carries them either (see toMetadata()).
     return parts.join(" ");
   }
 }
@@ -81,7 +124,13 @@ export class ConfigError extends Error {
 /** Map an HTTP status + parsed body to the taxonomy. */
 export function errorFromStatus(
   status: number,
-  context: { method: string; path: string; scope?: string },
+  context: {
+    method: string;
+    path: string;
+    scope?: string;
+    gate?: string;
+    requiredScopes?: readonly string[];
+  },
   retryAfterMs?: number,
 ): RedditError {
   switch (status) {
@@ -102,6 +151,8 @@ export function errorFromStatus(
           message: `Reddit denied ${context.method} ${context.path}: the authorisation lacks a required scope.`,
           status,
           scope: context.scope,
+          gate: context.gate,
+          requiredScopes: context.requiredScopes,
         });
       }
       return new RedditError({

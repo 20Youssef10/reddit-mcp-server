@@ -4,15 +4,21 @@
  * the registry wrapper's defensive branches get direct coverage.
  */
 
-import { describe, expect, it } from "vitest";
-import { RedditApiAdapter } from "../../src/reddit/adapter.js";
+import { describe, expect, it, vi } from "vitest";
+import { RedditApiAdapter, type RequestScope } from "../../src/reddit/adapter.js";
 import { RestClient } from "../../src/reddit/rest-client.js";
 import { TokenManager } from "../../src/reddit/auth.js";
 import { RateLimiter } from "../../src/reddit/rate-limit.js";
 import { ResponseCache } from "../../src/services/cache.js";
 import { loadConfig } from "../../src/config/index.js";
 import { createMockHttp, type MockRoute } from "../fixtures/mock-http.js";
-import { tokenResponseFixture } from "../fixtures/reddit.js";
+import {
+  moreChildrenResponse,
+  postFixture,
+  postListing,
+  threadWithMoreFixture,
+  tokenResponseFixture,
+} from "../fixtures/reddit.js";
 import { McpServer } from "@modelcontextprotocol/server";
 import { registerTools } from "../../src/tools/registry.js";
 import { buildDependencies } from "../../src/server.js";
@@ -39,17 +45,19 @@ function setupAdapter(routes: MockRoute[]) {
     authFilePath: "/tmp/none.json",
     fetchImpl: mock.fetchImpl,
   });
+  const limiter = new RateLimiter({ qpm: 100, sleep: async () => {} });
   const rest = new RestClient({
     baseUrl: "https://oauth.reddit.com",
     tokenManager,
-    limiter: new RateLimiter({ qpm: 100, sleep: async () => {} }),
+    limiter,
     cache: new ResponseCache(config.cache),
     fetchImpl: mock.fetchImpl,
     userAgent: "agent",
     timeoutMs: 2_000,
     sleep: async () => {},
   });
-  return { adapter: new RedditApiAdapter(rest), mock };
+  const scope: RequestScope = { requiredScopes: [] };
+  return { adapter: new RedditApiAdapter(rest, scope), mock, scope, limiter };
 }
 
 describe("adapter mapper branches — sparse payloads", () => {
@@ -466,6 +474,272 @@ describe("adapter mapper branches — sparse payloads", () => {
     expect(log.items[0]).toMatchObject({ action: "removelink", mod: "[unknown]", targetTitle: undefined });
     const banned = await adapter.getBannedUsers("t", {});
     expect(banned.items[0]).toMatchObject({ username: "b1", note: "spam", bannedAt: undefined });
+  });
+});
+
+describe("deep comment loading via /api/morechildren (C2)", () => {
+  const ids = (n: number, prefix = "more") => Array.from({ length: n }, (_unused, i) => `${prefix}${i.toString(36).padStart(3, "0")}`);
+
+  function setupWithMore(moreIds: string[]) {
+    const post = postFixture({ id: "post1" });
+    const routes: MockRoute[] = [
+      {
+        method: "GET",
+        match: `/comments/${post.id}`,
+        status: 200,
+        body: threadWithMoreFixture(post, { moreIds, parentId: post.name }),
+      },
+      {
+        method: "POST",
+        match: "/api/morechildren",
+        respond: (request) => {
+          const requested = (new URLSearchParams(request.body ?? "").get("children") ?? "")
+            .split(",")
+            .filter(Boolean);
+          return { status: 200, body: moreChildrenResponse(requested, post.name) };
+        },
+      },
+    ];
+    return { ...setupAdapter(routes), post };
+  }
+
+  function collectCommentIds(nodes: Array<{ id: string; replies: unknown[] }>): string[] {
+    const out: string[] = [];
+    const walk = (list: Array<{ id: string; replies: unknown[] }>) => {
+      for (const node of list) {
+        out.push(node.id);
+        walk(node.replies as Array<{ id: string; replies: unknown[] }>);
+      }
+    };
+    walk(nodes);
+    return out;
+  }
+
+  it("default behaviour makes no /api/morechildren calls and keeps the hidden count", async () => {
+    const { adapter, mock } = setupWithMore(ids(5));
+    const thread = await adapter.getThread(undefined, "post1", { commentDepth: 6 });
+    expect(mock.calls.filter((c) => c.url.includes("/api/morechildren"))).toHaveLength(0);
+    expect(thread.loadedMoreCount).toBeUndefined();
+    expect(thread.omittedCount).toBe(5);
+    expect(thread.moreChildrenIds).toEqual(ids(5));
+  });
+
+  it("loadMore merges children and counts omissions accurately", async () => {
+    const { adapter, mock } = setupWithMore(ids(5));
+    const thread = await adapter.getThread(undefined, "post1", { commentDepth: 6, loadMore: true });
+    const calls = mock.calls.filter((c) => c.url.includes("/api/morechildren"));
+    expect(calls).toHaveLength(1);
+    expect(new URLSearchParams(calls[0]!.body!).get("children")?.split(",")).toHaveLength(5);
+    expect(new URLSearchParams(calls[0]!.body!).get("link_id")).toBe("t3_post1");
+    expect(thread.loadedMoreCount).toBe(5);
+    expect(thread.omittedCount).toBe(0);
+    expect(thread.moreChildrenIds).toBeUndefined();
+    const all = collectCommentIds(thread.comments as Array<{ id: string; replies: unknown[] }>);
+    expect(new Set(all).size).toBe(all.length);
+    for (const id of ids(5)) expect(all).toContain(`t1_${id}`);
+  });
+
+  it("caps work at 3 batches / 60 children and offers the remainder as continuation", async () => {
+    const { adapter, mock } = setupWithMore(ids(75));
+    const thread = await adapter.getThread(undefined, "post1", { commentDepth: 6, loadMore: true });
+    const calls = mock.calls.filter((c) => c.url.includes("/api/morechildren"));
+    expect(calls).toHaveLength(3);
+    for (const call of calls) {
+      expect(new URLSearchParams(call.body!).get("children")!.split(",").length).toBeLessThanOrEqual(20);
+    }
+    expect(thread.loadedMoreCount).toBe(60);
+    expect(thread.moreChildrenIds).toHaveLength(15);
+    expect(thread.moreChildrenCount).toBe(15);
+    expect(thread.omittedCount).toBe(15);
+
+    // Second call with the continuation loads only the next slice — no duplicates.
+    const second = await adapter.getThread(undefined, "post1", {
+      commentDepth: 6,
+      moreChildrenIds: thread.moreChildrenIds,
+    });
+    const allSecond = collectCommentIds(second.comments as Array<{ id: string; replies: unknown[] }>);
+    expect(new Set(allSecond).size).toBe(allSecond.length);
+    expect(second.loadedMoreCount).toBe(15);
+    expect(second.moreChildrenIds).toBeUndefined();
+    expect(mock.calls.filter((c) => c.url.includes("/api/morechildren"))).toHaveLength(4);
+  });
+
+  it("every morechildren POST goes through RestClient's limiter (QPM accounting)", async () => {
+    const { adapter, limiter } = setupWithMore(ids(45));
+    const spy = vi.spyOn(limiter, "acquire");
+    await adapter.getThread(undefined, "post1", { commentDepth: 6, loadMore: true });
+    // 1 initial GET + 3 capped POSTs.
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it("respects depth: loaded children deeper than the cap stay omitted", async () => {
+    const post = postFixture({ id: "post1" });
+    const visible = {
+      kind: "t1",
+      data: {
+        ...moreChildrenResponse(["deep"]).json.data!.things![0]!.data,
+        name: "t1_visible",
+        replies: {
+          kind: "Listing",
+          data: {
+            children: [
+              {
+                kind: "more",
+                data: { id: "m", parent_id: "t1_visible", count: 1, children: ["deep"] },
+              },
+            ],
+          },
+        },
+      },
+    };
+    const { adapter } = setupAdapter([
+      { method: "GET", match: `/comments/${post.id}`, status: 200, body: [postListing([post]), { kind: "Listing", data: { children: [visible] } }] },
+      { method: "POST", match: "/api/morechildren", status: 200, body: moreChildrenResponse(["deep"], "t1_visible") },
+    ]);
+    const thread = await adapter.getThread(undefined, "post1", { commentDepth: 1, loadMore: true });
+    // Nothing attached (depth cut), so no loadedMoreCount is reported.
+    expect(thread.loadedMoreCount).toBeUndefined();
+    expect(thread.omittedCount).toBe(1);
+  });
+});
+
+describe("duplicate-post protection (V1)", () => {
+  const accepted = { json: { errors: [], data: { id: "t3_new", url: "https://www.reddit.com/r/test/comments/new" } } };
+
+  it("omits resubmit by default (Reddit duplicate protection stays active)", async () => {
+    const { adapter, mock } = setupAdapter([
+      { method: "POST", match: "/api/submit", status: 200, body: accepted },
+    ]);
+    await adapter.submitPost({ subreddit: "test", title: "x", kind: "self", text: "y" });
+    const call = mock.calls.find((c) => c.url.includes("/api/submit"));
+    expect(call?.body).toBeDefined();
+    expect(call!.body!).not.toContain("resubmit");
+  });
+
+  it("sends resubmit=true only when explicitly requested", async () => {
+    const { adapter, mock } = setupAdapter([
+      { method: "POST", match: "/api/submit", status: 200, body: accepted },
+    ]);
+    await adapter.submitPost({ subreddit: "test", title: "x", kind: "self", text: "y", resubmit: true });
+    const call = mock.calls.find((c) => c.url.includes("/api/submit"));
+    expect(call!.body!).toContain("resubmit=true");
+  });
+});
+
+describe("403 scope classification (H2)", () => {
+  const gatedCases: Array<{
+    name: string;
+    path: string;
+    scopes: string[];
+    gate: string;
+    expectedScope: string;
+    invoke: (adapter: RedditApiAdapter) => Promise<unknown>;
+  }> = [
+    {
+      name: "subscribe -> interactions",
+      path: "/api/subscribe",
+      scopes: ["subscribe"],
+      gate: "interactions",
+      expectedScope: "subscribe",
+      invoke: (a) => a.subscribe("test"),
+    },
+    {
+      name: "vote -> interactions",
+      path: "/api/vote",
+      scopes: ["vote"],
+      gate: "interactions",
+      expectedScope: "vote",
+      invoke: (a) => a.vote("t3_x", "up"),
+    },
+    {
+      name: "save -> interactions",
+      path: "/api/save",
+      scopes: ["save"],
+      gate: "interactions",
+      expectedScope: "save",
+      invoke: (a) => a.save("t3_x"),
+    },
+    {
+      name: "submit -> write",
+      path: "/api/submit",
+      scopes: ["submit"],
+      gate: "write",
+      expectedScope: "submit",
+      invoke: (a) => a.submitPost({ subreddit: "test", title: "x", kind: "self", text: "y" }),
+    },
+    {
+      name: "edit -> write",
+      path: "/api/editusertext",
+      scopes: ["edit"],
+      gate: "write",
+      expectedScope: "edit",
+      invoke: (a) => a.editContent("t3_x", "new body"),
+    },
+    {
+      name: "send-message -> messages",
+      path: "/api/compose",
+      scopes: ["privatemessages"],
+      gate: "messages",
+      expectedScope: "privatemessages",
+      invoke: (a) => a.sendMessage({ to: "friend", subject: "hi", text: "body" }),
+    },
+    {
+      name: "mod approve -> mod",
+      path: "/api/approve",
+      scopes: ["modposts"],
+      gate: "mod",
+      expectedScope: "modposts",
+      invoke: (a) => a.approve("t3_x"),
+    },
+    {
+      name: "mod ban -> mod",
+      path: "/api/friend",
+      scopes: ["modcontributors"],
+      gate: "mod",
+      expectedScope: "modcontributors",
+      invoke: (a) => a.banUser({ subreddit: "test", username: "troll" }),
+    },
+    {
+      name: "mod log -> mod",
+      path: "/about/log",
+      scopes: ["modlog"],
+      gate: "mod",
+      expectedScope: "modlog",
+      invoke: (a) => a.getModLog("test", {}),
+    },
+  ];
+
+  for (const testCase of gatedCases) {
+    it(`gated 403 for ${testCase.name} yields SCOPE_MISSING with scope + gate`, async () => {
+      const { adapter, scope } = setupAdapter([
+        { method: "POST", match: testCase.path, status: 403, body: {} },
+        { method: "GET", match: testCase.path, status: 403, body: {} },
+      ]);
+      scope.requiredScopes = testCase.scopes;
+      scope.gate = testCase.gate;
+      const error = (await testCase.invoke(adapter).catch((e: unknown) => e)) as {
+        code: string;
+        scope?: string;
+        gate?: string;
+      };
+      expect(error.code).toBe("SCOPE_MISSING");
+      expect(error.scope).toBe(testCase.expectedScope);
+      expect(error.gate).toBe(testCase.gate);
+    });
+  }
+
+  it("403 on an unlisted endpoint still degrades to ACCESS_DENIED (no implicated scope)", async () => {
+    const { adapter, scope } = setupAdapter([
+      { method: "GET", match: "/r/private/about", status: 403, body: {} },
+    ]);
+    scope.requiredScopes = ["read"]; // registry would set this, but /about is not scope-sensitive
+    const error = (await adapter.getSubreddit("private").catch((e: unknown) => e)) as {
+      code: string;
+      message: string;
+    };
+    expect(error.code).toBe("ACCESS_DENIED");
+    expect(error.message).toContain("2027-01-12");
+    expect(error.message).not.toContain("secret");
   });
 });
 

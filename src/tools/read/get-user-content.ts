@@ -7,7 +7,13 @@ import {
   UsernameSchema,
 } from "../../util/validation.js";
 import { decodeCursor, encodeCursor } from "../../util/pagination.js";
-import { userContentView, UserContentItemSchema } from "../views.js";
+import {
+  userContentView,
+  UserContentItemSchema,
+  outputBudget,
+  outputBudgetFields,
+  renderBudgetLine,
+} from "../views.js";
 import { applyByteBudget, jsonSize } from "../../services/budget.js";
 import { UNTRUSTED_CONTENT_BANNER } from "../../util/text.js";
 
@@ -36,7 +42,7 @@ export const getUserContentTool = defineTool({
     items: z.array(UserContentItemSchema),
     nextCursor: z.string().optional(),
     omittedNsfw: z.number().optional(),
-    truncated: z.boolean().optional(),
+    ...outputBudgetFields,
   }),
   mutating: false,
   handler: async (input, ctx) => {
@@ -52,9 +58,21 @@ export const getUserContentTool = defineTool({
     const omittedNsfw = result.items.length - kept.length;
     const views = kept.map((item) => userContentView(item, ctx.config.budgets.bodyMaxChars));
     const budgeted = applyByteBudget(views, ctx.config.budgets.structuredMaxBytes, jsonSize);
+    const budget = outputBudget({
+      truncated: budgeted.truncated,
+      omittedCount: views.length - budgeted.items.length,
+      reason: budgeted.truncated ? "byte" : undefined,
+      applied: {
+        listingMaxLimit: ctx.config.budgets.listingMaxLimit,
+        bodyMaxChars: ctx.config.budgets.bodyMaxChars,
+        structuredMaxBytes: ctx.config.budgets.structuredMaxBytes,
+      },
+    });
     const note = ctx.nsfw.listingNote(omittedNsfw);
     const lines = [UNTRUSTED_CONTENT_BANNER];
     if (note) lines.push(`${note}.`);
+    const budgetLine = renderBudgetLine(budget);
+    if (budgetLine !== undefined) lines.push(budgetLine);
     if (budgeted.items.length === 0) lines.push("No content returned.");
     return {
       data: {
@@ -63,7 +81,7 @@ export const getUserContentTool = defineTool({
         items: budgeted.items,
         nextCursor: encodeCursor(result.after),
         omittedNsfw: omittedNsfw > 0 ? omittedNsfw : undefined,
-        truncated: budgeted.truncated || undefined,
+        ...budget,
       },
       text: lines.join("\n"),
     };

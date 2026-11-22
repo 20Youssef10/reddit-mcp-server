@@ -3,15 +3,39 @@ name: CI
 on:
   push:
     branches: [main]
+    # Tag pushes build + checksum release artifacts only. Publishing is done
+    # exclusively by the protected `publish.yml` workflow on a GitHub release.
+    tags: ["v*"]
   pull_request:
+  # The live conformance job used to be gated on `schedule` with no trigger,
+  # so it never ran. This cron makes it real (daily 03:17 UTC).
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      run_live:
+        description: "Run the live Reddit conformance smoke suite (needs live-conformance secrets)"
+        type: boolean
+        default: false
+
+# Least privilege for every job. Fork PRs get a read-only token and no secrets;
+# the live job additionally lives in a protected Environment.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
+    name: Verify (lint, typecheck, build, test, conformance)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4 (v4.4.0)
         with:
           node-version: 22
           cache: npm
@@ -19,8 +43,15 @@ jobs:
       - name: Install
         run: npm ci
 
+      - name: Verify npm registry signatures (supply chain)
+        run: npm audit signatures
+
       - name: Audit dependencies (fail on high advisories)
         run: npm audit --audit-level=high
+
+      - name: Dependency review (PRs only)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4 branch (= v4.9.0)
 
       - name: Lint
         run: npm run lint
@@ -29,35 +60,135 @@ jobs:
         run: npm run check
 
       - name: Build
-        run: npm run build
+        run: npm run build:clean
 
       - name: Test with coverage gates (>=90% lines, >=85% branches)
         run: npm run test:coverage -- --coverage.thresholds.lines=90 --coverage.thresholds.branches=85
 
+      - name: Performance budget (bench JSON, p95 < 50ms + CI multiplier)
+        run: npm run bench:ci
+
+      # @modelcontextprotocol/inspector is pinned to 2.16.0 in devDependencies;
+      # both scripts call the local binary, so no npx runtime fetch is possible.
       - name: MCP Inspector conformance (tools/list, modern era)
         run: npm run inspect
 
       - name: Inspector conformance (representative tools/call, no credentials)
-        run: npx -y @modelcontextprotocol/inspector --cli node dist/index.js --protocol-era modern --method tools/call --tool-name reddit_get_subreddit --tool-arg subreddit=announcements
-        continue-on-error: false
+        # Inspector 2.16 exits non-zero when a tool returns isError:true. With no
+        # credentials that is the expected result, so assert the structured
+        # CONFIG_MISSING envelope rather than the CLI exit code. A missing tool
+        # or malformed error envelope still fails this check.
+        run: |
+          set -euo pipefail
+          out="$(npm run inspect:call 2>&1 || true)"
+          echo "$out"
+          if ! grep -Eq '"code"[[:space:]]*:[[:space:]]*"CONFIG_MISSING"' <<<"$out"; then
+            echo "::error::Expected CONFIG_MISSING error envelope from tools/call"
+            exit 1
+          fi
+
+  release:
+    # Build + checksum artifacts from the exact commit that was tagged.
+    # NO publish step here: npm publish only happens via publish.yml, which is
+    # bound to the protected `npm-publish` environment and an OIDC id-token.
+    name: Release artifacts (tag push)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4 (v4.4.0)
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (exact tagged commit)
+        run: npm run build:clean
+
+      - name: Pack tarball (dry publish — no registry write)
+        run: npm pack
+
+      - name: Generate SHA256SUMS (dist/** + tarball)
+        run: npm run checksums
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4 (v4.6.2)
+        with:
+          name: release-${{ github.ref_name }}
+          path: |
+            dist/**
+            *.tgz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
 
   live-smoke:
     # Opt-in scheduled/pre-release job: real API round-trips against the
     # stakeholder account + private test subreddit (secrets from the CI vault).
-    if: github.event_name == 'schedule'
+    # Protected Environment: secrets are only available to this job, never to
+    # pull_request runs (including fork PRs).
+    name: Live conformance smoke (real Reddit API)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_live)
+    environment: live-conformance
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4 (v4.4.0)
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run build
-      - run: npm run test:live
+      - run: npm run build:clean
+
+      # Never false-pass: if any credential is missing we skip the live suite
+      # with an explicit warning instead of silently reporting green.
+      - name: Preflight live credentials
+        id: creds
+        shell: bash
+        env:
+          LIVE_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          LIVE_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          LIVE_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
+          LIVE_TEST_SUBREDDIT: ${{ secrets.REDDIT_TEST_SUBREDDIT }}
+        run: |
+          if [[ -z "$LIVE_CLIENT_ID" || -z "$LIVE_CLIENT_SECRET" || -z "$LIVE_REFRESH_TOKEN" || -z "$LIVE_TEST_SUBREDDIT" ]]; then
+            echo "::warning::Live credentials missing — live suite will report SKIP, never a false pass."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Live smoke suite
+        if: steps.creds.outputs.present == 'true'
+        run: npm run test:live
         env:
           REDDIT_LIVE_TESTS: "1"
+          # Feature gates must be enabled here: without them the write,
+          # interaction, moderation and message tools are not registered and
+          # the live tools/call round-trips would fail with "unknown tool".
+          REDDIT_ENABLE_WRITE: "true"
+          REDDIT_ENABLE_INTERACTIONS: "true"
+          REDDIT_ENABLE_MOD: "true"
+          REDDIT_ENABLE_MESSAGES: "true"
           REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
           REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
           REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
           REDDIT_TEST_SUBREDDIT: ${{ secrets.REDDIT_TEST_SUBREDDIT }}
+          # Opt-in suites: moderation needs an account that moderates the test
+          # sub; the message suite needs a consenting recipient account. If
+          # REDDIT_LIVE_MESSAGE_RECIPIENT is absent, that suite skips cleanly
+          # (never a false pass). REDDIT_LIVE_READ_SUBREDDIT is optional and
+          # defaults to "announcements" when the repo/variable is unset.
+          REDDIT_LIVE_MOD: "1"
+          REDDIT_LIVE_MESSAGE_RECIPIENT: ${{ secrets.REDDIT_LIVE_MESSAGE_RECIPIENT }}
+          REDDIT_LIVE_READ_SUBREDDIT: ${{ vars.REDDIT_LIVE_READ_SUBREDDIT }}
+
+      - name: Live suite skipped (no credentials)
+        if: steps.creds.outputs.present != 'true'
+        run: echo "::notice::Live suite skipped — configure the live-conformance Environment secrets to enable it."

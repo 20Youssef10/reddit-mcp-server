@@ -2,13 +2,14 @@
 
 | Document Control | |
 |---|---|
-| **Status** | COMPLETE — **AWAITING AUTHORISATION (Phase 9 approval gate). No implementation performed.** |
+| **Status** | IMPLEMENTED — v1.0.0 is built and released. This report is the **design basis** for that implementation, not a pending proposal. |
 | **Date** | 2026-11-22 |
 | **Version** | 1.0 |
 | **Prepared by** | Principal Engineering review (autonomous architect engagement) |
-| **Target project** | `reddit-mcp-server` — greenfield (no repository exists yet; workspace reconnaissance confirmed no code, no specs, no uploads) |
-| **Discipline** | Phase 0 rules observed: no code written, no dependencies installed, no files created other than this report |
-| **Delivery location** | `download/reddit-mcp-server-research-and-plan.md` (in the target repository this belongs in `docs/research-and-plan.md`) |
+| **Target project** | `reddit-mcp-server` — implemented in this repository (plan stages 0–5; local stdio MCP server). |
+| **Discipline** | Design document. The implementation lives in `src/`, `tests/`, and generated `docs/tools.md`; realised decisions and deviations are recorded in [docs/architecture.md](architecture.md). |
+| **Location** | `docs/research-and-plan.md` (this file). |
+| **Live gaps** | Items that still require real Reddit credentials (notably the live scope probe and the `modconfig` question) are tracked in [CHANGELOG.md](../CHANGELOG.md) and [docs/scope-matrix.md](scope-matrix.md). |
 
 ---
 
@@ -389,7 +390,7 @@ App-only tokens (`client_credentials`) serve read tools; user tokens (authorisat
 
 ### 8.3 Context-window feasibility — **feasible with enforced budgets** [A]
 
-Design budgets (tunable): post listings default 25 items (max 100) at ~80–120 tokens/item trimmed → 2.5–3 K tokens typical; comment trees default 100 comments, depth ≤ 6, body ≤ 500 chars with `[truncated]` markers → ≤ 20 K tokens worst case; per-tool soft budget ~32 KB structured output. These budgets are enforced in the service layer (FR-09) — Reddit threads can be arbitrarily large, so unbounded responses are the default failure mode without them.
+Design budgets (tunable): post listings default 25 items (max 100) at ~80–120 tokens/item trimmed → 2.5–3 K tokens typical; comment trees default 100 comments, depth 6 (maximum 10), body ≤ 500 chars with `[truncated]` markers → ≤ 20 K tokens worst case; per-tool soft budget ~32 KB structured output. These budgets are enforced in the service layer (FR-09) — Reddit threads can be arbitrarily large, so unbounded responses are the default failure mode without them.
 
 ### 8.4 Moderation feasibility — **feasible, testing-constrained**
 
@@ -842,7 +843,7 @@ Annotations column: **RO** = `readOnlyHint`, **DE** = `destructiveHint`, **ID** 
 | `reddit_get_subreddit_rules` | Community rules | subreddit | `read` | RO, OW |
 | `reddit_list_posts` | Feed listings: hot / new / top / rising / controversial / best | subreddit, sort, time, limit ≤ 100, cursor | `read` | RO, OW |
 | `reddit_get_post` | Post detail by ID **or** validated reddit.com URL | post_id \| url | `read` | RO, OW |
-| `reddit_get_comments` | Comment tree with budgets | post_id, sort, limit ≤ 100, depth ≤ 6, cursor | `read` | RO, OW |
+| `reddit_get_comments` | Comment tree with budgets | post_id, sort, limit ≤ 100, depth 6 (maximum 10), cursor | `read` | RO, OW |
 | `reddit_search_posts` | Search posts, optionally subreddit-scoped | query, subreddit?, sort, time, limit, cursor | `read` | RO, OW |
 | `reddit_search_subreddits` | Find subreddits by name/topic | query, exact? | `read` | RO, OW |
 | `reddit_get_user` | User profile (karma, cake day, status) | username | `read` | RO, OW |
@@ -890,7 +891,17 @@ Annotations column: **RO** = `readOnlyHint`, **DE** = `destructiveHint`, **ID** 
 | `reddit_mod_modmail_list` | New-modmail conversations | subreddit/entity, state?, limit, cursor | `modmail` | RO, OW |
 | `reddit_mod_modmail_reply` | Reply to a modmail conversation | conversation_id, body, is_internal? | `modmail` | OW |
 | `reddit_mod_distinguish` | Distinguish (and optionally sticky) a mod's own comment | thing_id, how: yes\|no\|admin, sticky? | `modposts` | OW |
-| `reddit_mod_set_post_moderation` | Post state: lock, sticky, mark NSFW/spoiler | post_id, locked?, sticky?, nsfw?, spoiler? | `modposts` (`modconfig` for nsfw/spoiler — verify) | OW |
+| `reddit_mod_set_post_moderation` | Post state: lock, sticky, mark NSFW/spoiler | post_id, locked?, sticky?, nsfw?, spoiler? | `modposts` (`modconfig` for nsfw/spoiler — **source-derived**, live probe pending) | OW |
+
+> **Scope provenance (whole catalogue).** Every mapping in this appendix and in
+> [docs/scope-matrix.md](scope-matrix.md) is **source-derived** from each tool's
+> declared `requiredScopes`, not confirmed against the live Reddit API. In
+> particular, the `modconfig` requirement for NSFW/spoiler state changes is a
+> source-derived assumption. With real credentials, run the live probe:
+> `npm run build && node dist/cli.js scopes` (and `npm run doctor` to see the
+> scopes actually granted at login). Only then upgrade the matrix cell tags
+> from `source-only` to `verified`, recording the probe date. **No live
+> verification has been performed.**
 
 ---
 

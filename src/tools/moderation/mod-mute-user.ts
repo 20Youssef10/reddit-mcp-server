@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool } from "../define.js";
 import { SubredditNameSchema, UsernameSchema } from "../../util/validation.js";
 
 /** FR-05: mute modmail from a user (Appendix A.4, DE annotation, 3-day mute). */
@@ -14,7 +14,7 @@ export const modMuteUserTool = defineTool({
   requiresUserAuth: true,
   requiredScopes: ["modcontributors"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  annotations: annotationsFor("remove", false),
   inputSchema: z.object({
     subreddit: SubredditNameSchema.describe("Subreddit you moderate"),
     username: UsernameSchema.describe("User to mute"),

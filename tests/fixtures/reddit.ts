@@ -15,6 +15,7 @@ import type {
   RedditSubredditData,
   RedditUserData,
   RedditMessageData,
+  RedditMoreData,
   RedditRulesResponse,
   RtJson,
 } from "../../src/reddit/types.js";
@@ -200,4 +201,57 @@ export function threadFixture(post: RedditPostData, comments: RedditListing<Redd
     postListing([post]),
     comments,
   ];
+}
+
+/** Options for {@link threadWithMoreFixture}. */
+export interface ThreadWithMoreOptions {
+  /** Base36 IDs Reddit advertises under the "more" placeholder. */
+  moreIds: string[];
+  /** Parent fullname for the placeholder (defaults to the post). */
+  parentId?: string;
+  /** Reddit-reported hidden count (may exceed the visible ID list). */
+  count?: number;
+  /** Number of ordinary top-level comments to include. */
+  topLevel?: number;
+}
+
+/**
+ * Thread payload containing a `kind: "more"` placeholder (C2). The placeholder
+ * is a sibling of the top-level comments so it is collected on the first pass.
+ */
+export function threadWithMoreFixture(post: RedditPostData, options: ThreadWithMoreOptions) {
+  const tops = Array.from({ length: options.topLevel ?? 1 }, (_unused, i) => {
+    const top = commentFixture({ id: `visible${i}`, parent_id: post.name });
+    top.replies = "";
+    return { kind: "t1", data: top };
+  });
+  const more: { kind: string; data: RedditMoreData } = {
+    kind: "more",
+    data: {
+      id: "more1",
+      name: "t1_more1",
+      parent_id: options.parentId ?? post.name,
+      count: options.count ?? options.moreIds.length,
+      children: options.moreIds,
+    },
+  };
+  return [
+    postListing([post]),
+    listingFixture([...tops, more] as Array<{ kind: string; data: unknown }>),
+  ];
+}
+
+/** Build a /api/morechildren response for the requested IDs. */
+export function moreChildrenResponse(ids: string[], parentId?: string) {
+  return {
+    json: {
+      errors: [],
+      data: {
+        things: ids.map((id) => ({
+          kind: "t1",
+          data: commentFixture({ id, parent_id: parentId ?? "t3_abc0001" }),
+        })),
+      },
+    },
+  };
 }

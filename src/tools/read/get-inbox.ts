@@ -2,7 +2,14 @@ import { z } from "zod";
 import { defineTool, UNTRUSTED_CONTENT_WARNING } from "../define.js";
 import { CursorSchema, InboxBoxSchema, ListingLimitSchema } from "../../util/validation.js";
 import { decodeCursor, encodeCursor } from "../../util/pagination.js";
-import { messageView, MessageViewSchema, renderMessage } from "../views.js";
+import {
+  messageView,
+  MessageViewSchema,
+  renderMessage,
+  outputBudget,
+  outputBudgetFields,
+  renderBudgetLine,
+} from "../views.js";
 import { applyByteBudget, jsonSize } from "../../services/budget.js";
 import { UNTRUSTED_CONTENT_BANNER } from "../../util/text.js";
 
@@ -28,6 +35,7 @@ export const getInboxTool = defineTool({
     box: z.string(),
     messages: z.array(MessageViewSchema),
     nextCursor: z.string().optional(),
+    ...outputBudgetFields,
   }),
   mutating: false,
   handler: async (input, ctx) => {
@@ -39,14 +47,26 @@ export const getInboxTool = defineTool({
     });
     const views = result.items.map((message) => messageView(message, ctx.config.budgets.bodyMaxChars));
     const budgeted = applyByteBudget(views, ctx.config.budgets.structuredMaxBytes, jsonSize);
+    const budget = outputBudget({
+      truncated: budgeted.truncated,
+      omittedCount: views.length - budgeted.items.length,
+      reason: budgeted.truncated ? "byte" : undefined,
+      applied: {
+        listingMaxLimit: ctx.config.budgets.listingMaxLimit,
+        bodyMaxChars: ctx.config.budgets.bodyMaxChars,
+        structuredMaxBytes: ctx.config.budgets.structuredMaxBytes,
+      },
+    });
     const lines = [UNTRUSTED_CONTENT_BANNER];
+    const budgetLine = renderBudgetLine(budget);
+    if (budgetLine !== undefined) lines.push(budgetLine);
     lines.push(
       budgeted.items.length === 0
         ? "Inbox is empty."
         : budgeted.items.map((m) => renderMessage(m)).join("\n"),
     );
     return {
-      data: { box, messages: budgeted.items, nextCursor: encodeCursor(result.after) },
+      data: { box, messages: budgeted.items, nextCursor: encodeCursor(result.after), ...budget },
       text: lines.join("\n"),
     };
   },

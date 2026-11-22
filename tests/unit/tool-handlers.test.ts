@@ -21,11 +21,13 @@ import {
   commentTreeFixture,
   listingFixture,
   messageFixture,
+  moreChildrenResponse,
   postFixture,
   postListing,
   rulesFixture,
   subredditFixture,
   threadFixture,
+  threadWithMoreFixture,
   tokenResponseFixture,
   userFixture,
   rtJsonOk,
@@ -143,6 +145,70 @@ describe("tool handlers — read domain (14)", () => {
     );
     expect(byUrl.data.subreddit).toBe("ml");
     expect(byUrl.data.selftext).toContain("RAG");
+  });
+
+  it("reddit_get_comments deep-loads 'more' children and exposes an opaque continuation (C2)", async () => {
+    const post = postFixture({ id: "post1" });
+    const hidden = Array.from({ length: 70 }, (_unused, i) => `hid${i.toString(36).padStart(3, "0")}`);
+    const ctx = await makeContext([
+      {
+        method: "GET",
+        match: "/r/all/comments/post1",
+        status: 200,
+        body: threadWithMoreFixture(post, { moreIds: hidden, parentId: post.name }),
+      },
+      {
+        method: "POST",
+        match: "/api/morechildren",
+        respond: (request) => {
+          const requested = (new URLSearchParams(request.body ?? "").get("children") ?? "")
+            .split(",")
+            .filter(Boolean);
+          return { status: 200, body: moreChildrenResponse(requested, post.name) };
+        },
+      },
+    ]);
+
+    const first = await runTool("reddit_get_comments", { post_id: "post1", load_more: true, limit: 100 }, ctx);
+    expect(first.text).toContain("Loaded 60 more comments");
+    expect(first.data.moreChildren).toBeDefined();
+    expect(first.data.moreChildrenCount).toBe(10);
+    expect(first.data.moreChildren).not.toContain("hid");
+    const ids = (first.data.comments as Array<{ id: string; replies: unknown[] }>).map((c) => c.id);
+    expect(ids).toContain("t1_hid000");
+
+    const second = await runTool(
+      "reddit_get_comments",
+      { post_id: "post1", more_children: first.data.moreChildren },
+      ctx,
+    );
+    expect(second.text).toContain("Loaded 10 more comments");
+    expect(second.data.moreChildren).toBeUndefined();
+    const secondIds = (second.data.comments as Array<{ id: string; replies: unknown[] }>).map((c) => c.id);
+    // The ordinary first-page comment naturally appears in both pages; the
+    // deep-loaded slices themselves must not overlap.
+    const loadedFirst = ids.filter((id) => id.startsWith("t1_hid"));
+    const loadedSecond = secondIds.filter((id) => id.startsWith("t1_hid"));
+    expect(loadedFirst).toHaveLength(60);
+    expect(loadedSecond).toHaveLength(10);
+    expect(loadedFirst.filter((id) => loadedSecond.includes(id))).toEqual([]);
+  });
+
+  it("reddit_get_comments leaves deep loading off by default but advertises the continuation (C2)", async () => {
+    const post = postFixture({ id: "post1" });
+    const ctx = await makeContext([
+      {
+        method: "GET",
+        match: "/r/all/comments/post1",
+        status: 200,
+        body: threadWithMoreFixture(post, { moreIds: ["h1", "h2"], parentId: post.name }),
+      },
+    ]);
+    const result = await runTool("reddit_get_comments", { post_id: "post1" }, ctx);
+    expect(result.text).not.toContain("Loaded");
+    expect(result.text).toContain("Pass load_more / the moreChildren continuation to load 2 more comments.");
+    expect(result.data.moreChildren).toBeDefined();
+    expect(result.data.comments).toHaveLength(1); // only the ordinary visible comment
   });
 
   it("reddit_get_comments budgets and notes omissions", async () => {

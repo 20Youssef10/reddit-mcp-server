@@ -8,7 +8,14 @@ import {
   TimeRangeSchema,
 } from "../../util/validation.js";
 import { decodeCursor, encodeCursor } from "../../util/pagination.js";
-import { postSummaryView, renderPostLine, PostSummarySchema } from "../views.js";
+import {
+  postSummaryView,
+  renderPostLine,
+  PostSummarySchema,
+  outputBudget,
+  outputBudgetFields,
+  renderBudgetLine,
+} from "../views.js";
 import { applyByteBudget, jsonSize } from "../../services/budget.js";
 import { UNTRUSTED_CONTENT_BANNER } from "../../util/text.js";
 
@@ -39,7 +46,7 @@ export const searchPostsTool = defineTool({
     posts: z.array(PostSummarySchema),
     nextCursor: z.string().optional(),
     omittedNsfw: z.number().optional(),
-    truncated: z.boolean().optional(),
+    ...outputBudgetFields,
   }),
   mutating: false,
   handler: async (input, ctx) => {
@@ -54,9 +61,21 @@ export const searchPostsTool = defineTool({
     const filtered = ctx.nsfw.filterListing(result.items);
     const mapped = filtered.items.map((post) => postSummaryView(post, 200));
     const budgeted = applyByteBudget(mapped, ctx.config.budgets.structuredMaxBytes, jsonSize);
+    const budget = outputBudget({
+      truncated: budgeted.truncated,
+      omittedCount: mapped.length - budgeted.items.length,
+      reason: budgeted.truncated ? "byte" : undefined,
+      applied: {
+        listingMaxLimit: ctx.config.budgets.listingMaxLimit,
+        bodyMaxChars: ctx.config.budgets.bodyMaxChars,
+        structuredMaxBytes: ctx.config.budgets.structuredMaxBytes,
+      },
+    });
     const note = ctx.nsfw.listingNote(filtered.omittedNsfw);
     const lines = [UNTRUSTED_CONTENT_BANNER];
     if (note) lines.push(`${note}.`);
+    const budgetLine = renderBudgetLine(budget);
+    if (budgetLine !== undefined) lines.push(budgetLine);
     lines.push(...(budgeted.items.length === 0 ? ["No results."] : budgeted.items.map(renderPostLine)));
     return {
       data: {
@@ -65,7 +84,7 @@ export const searchPostsTool = defineTool({
         posts: budgeted.items,
         nextCursor: encodeCursor(result.after),
         omittedNsfw: filtered.omittedNsfw > 0 ? filtered.omittedNsfw : undefined,
-        truncated: budgeted.truncated || undefined,
+        ...budget,
       },
       text: lines.join("\n"),
     };

@@ -7,6 +7,7 @@
 
 import type {
   BannedUser,
+  Comment,
   ContentRef,
   FlairOption,
   ListingResult,
@@ -33,6 +34,8 @@ import type {
   RedditFlairSelectorResponse,
   RedditListing,
   RedditMessageData,
+  RedditMoreChildrenResponse,
+  RedditMoreData,
   RedditModActionData,
   RedditModmailConversationResponse,
   RedditModmailConversationsResponse,
@@ -43,6 +46,8 @@ import type {
   RtJson,
 } from "./types.js";
 import { RedditError } from "./errors.js";
+import { getScope } from "../util/request-context.js";
+import type { RequestScope } from "../util/request-context.js";
 import { assertRtJsonOk } from "./rest-client.js";
 import type { RestClient } from "./rest-client.js";
 import {
@@ -61,17 +66,182 @@ import {
   mapSubreddit,
 } from "./mappers.js";
 
+/**
+ * Per-call OAuth context (F-04). The registry publishes it through
+ * AsyncLocalStorage (`runWithScope`); the adapter reads it via `getScope()`.
+ * Re-exported for callers that constructed the adapter with an explicit
+ * fallback scope (direct adapter use in tests).
+ */
+export type { RequestScope } from "../util/request-context.js";
+
+/**
+ * Adapter-owned endpoint -> OAuth scope map. Only endpoints where a 403 can
+ * plausibly mean "missing scope" are listed; a 403 on any other endpoint (for
+ * example a private subreddit's /about) stays ACCESS_DENIED. The first matching
+ * fragment wins, so order from most specific to least.
+ */
+const SCOPE_BY_ENDPOINT: ReadonlyArray<readonly [string, string]> = [
+  ["/api/mod/conversations", "modmail"],
+  ["/api/set_subreddit_sticky", "modposts"],
+  ["/api/read_all_messages", "privatemessages"],
+  ["/api/editusertext", "edit"],
+  ["/api/unfriend", "modcontributors"],
+  ["/api/distinguish", "modposts"],
+  ["/api/marknsfw", "modconfig"],
+  ["/api/unmarknsfw", "modconfig"],
+  ["/api/spoiler", "modconfig"],
+  ["/api/unspoiler", "modconfig"],
+  ["/api/subscribe", "subscribe"],
+  ["/api/submit", "submit"],
+  ["/api/comment", "submit"],
+  ["/api/compose", "privatemessages"],
+  ["/api/unsave", "save"],
+  ["/api/approve", "modposts"],
+  ["/api/remove", "modposts"],
+  ["/api/unlock", "modposts"],
+  ["/api/report", "report"],
+  ["/api/vote", "vote"],
+  ["/api/save", "save"],
+  ["/api/friend", "modcontributors"],
+  ["/api/lock", "modposts"],
+  ["/api/del", "edit"],
+  ["/api/v1/me", "identity"],
+  ["/subreddits/mine/moderator", "modself"],
+  ["/subreddits/mine/subscriber", "mysubreddits"],
+  ["/about/log", "modlog"],
+  ["/about/banned", "modcontributors"],
+  ["/message/", "privatemessages"],
+  ["/saved", "history"],
+];
+
+// --- Deep comment loading bounds (C2) ---------------------------------------
+// A single call issues at most MAX_MORE_BATCHES POSTs of at most
+// MAX_MORE_PER_BATCH IDs each. Loaded children are never re-scanned for new
+// "more" placeholders, so there is no recursion loop. Whatever remains is
+// surfaced as an opaque continuation token instead of being fetched eagerly.
+const MAX_MORE_BATCHES = 3;
+const MAX_MORE_PER_BATCH = 20;
+const MAX_MORE_TOTAL = MAX_MORE_BATCHES * MAX_MORE_PER_BATCH; // 60
+const MAX_AVAILABLE_MORE_IDS = 200; // matches pagination.ts token bound
+
+interface MorePlaceholder {
+  parentId: string;
+  ids: string[];
+  count: number;
+}
+
+interface LocatedComment {
+  node: Comment;
+  depth: number;
+}
+
+/** Walk a wire comment listing and collect every "more" placeholder. */
+function collectMorePlaceholders(
+  children: Array<{ kind: string; data: unknown }>,
+  out: MorePlaceholder[],
+): void {
+  for (const child of children) {
+    if (child.kind === "more") {
+      const data = child.data as Partial<RedditMoreData> | undefined;
+      const ids = Array.isArray(data?.children)
+        ? data.children.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      if (ids.length > 0) {
+        out.push({
+          parentId: data?.parent_id ?? "",
+          ids,
+          count: typeof data?.count === "number" && data.count > 0 ? data.count : ids.length,
+        });
+      }
+      continue;
+    }
+    if (child.kind === "t1") {
+      const data = child.data as RedditCommentData | undefined;
+      if (data?.replies && typeof data.replies === "object") {
+        collectMorePlaceholders(
+          (data.replies as RedditListing<RedditCommentData>).data?.children ?? [],
+          out,
+        );
+      }
+    }
+  }
+}
+
+function uniqueIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function locateComments(comments: readonly Comment[], depth: number, out: Map<string, LocatedComment>): void {
+  for (const node of comments) {
+    if (!out.has(node.id)) out.set(node.id, { node, depth });
+    locateComments(node.replies, depth + 1, out);
+  }
+}
+
+/** Map one /api/morechildren thing to a domain Comment (no nested "more" work). */
+function mapLoadedComment(data: RedditCommentData, postId: string): Comment {
+  return {
+    id: data.name,
+    postId,
+    author: data.author ?? "[deleted]",
+    body: data.body ?? "[removed]",
+    score: data.score ?? 0,
+    createdAt: iso(data.created_utc),
+    edited: data.edited !== false && data.edited !== undefined,
+    isSubmitter: data.is_submitter ?? false,
+    distinguished: data.distinguished ?? undefined,
+    stickied: data.stickied ?? false,
+    replies: [],
+    omittedReplies: 0,
+  };
+}
+
 export class RedditApiAdapter implements RedditDataPort {
   private readonly rest: RestClient;
+  private readonly requestScope: RequestScope;
 
-  constructor(rest: RestClient) {
+  constructor(rest: RestClient, requestScope: RequestScope = { requiredScopes: [] }) {
     this.rest = rest;
+    this.requestScope = requestScope;
+  }
+
+  /** Scope/gate context attached to every REST request for 403 classification. */
+  private denyContext(path: string) {
+    // Prefer the request-scoped value (F-04); the constructor value is only a
+    // fallback for direct adapter use outside a registry-dispatched tool call.
+    const current = getScope() ?? this.requestScope;
+    const required = current.requiredScopes;
+    const mapped = SCOPE_BY_ENDPOINT.find(([fragment]) => path.includes(fragment))?.[1];
+    // Only claim a scope when the endpoint is known to be scope-sensitive.
+    // Fall back to the tool's first required scope when the endpoint's mapped
+    // scope is not among them; otherwise leave the 403 ungated (ACCESS_DENIED).
+    const scope = mapped === undefined ? undefined : required.includes(mapped) ? mapped : required[0];
+    return {
+      scopeOnDeny: scope,
+      gate: current.gate,
+      requiredScopes: required,
+    };
+  }
+
+  private getJson<T>(input: Parameters<RestClient["getJson"]>[0]): Promise<T> {
+    return this.rest.getJson<T>({ ...input, ...this.denyContext(input.path) });
+  }
+
+  private postForm<T>(input: Parameters<RestClient["postForm"]>[0]): Promise<T> {
+    return this.rest.postForm<T>({ ...input, ...this.denyContext(input.path) });
   }
 
   // ---------------------------------------------------------------- identity
 
   async getMyIdentity(): Promise<RedditIdentity> {
-    const data = await this.rest.getJson<RedditUserData>({
+    const data = await this.getJson<RedditUserData>({
       path: "/api/v1/me",
       auth: "user",
       cacheClass: "none",
@@ -89,7 +259,7 @@ export class RedditApiAdapter implements RedditDataPort {
   }
 
   async getMySubscriptions(options: PageOptions): Promise<ListingResult<SubredditSummary>> {
-    const listing = await this.rest.getJson<RedditListing<RedditSubredditData>>({
+    const listing = await this.getJson<RedditListing<RedditSubredditData>>({
       path: "/subreddits/mine/subscriber",
       auth: "user",
       cacheClass: "listing",
@@ -104,7 +274,7 @@ export class RedditApiAdapter implements RedditDataPort {
   // ------------------------------------------------------------- public reads
 
   async getSubreddit(name: string): Promise<SubredditSummary> {
-    const listing = await this.rest.getJson<RedditListing<RedditSubredditData>>({
+    const listing = await this.getJson<RedditListing<RedditSubredditData>>({
       path: `/r/${name}/about`,
       auth: "app",
       cacheClass: "subredditInfo",
@@ -116,7 +286,7 @@ export class RedditApiAdapter implements RedditDataPort {
   }
 
   async getSubredditRules(name: string): Promise<SubredditRule[]> {
-    const payload = await this.rest.getJson<RedditRulesResponse>({
+    const payload = await this.getJson<RedditRulesResponse>({
       path: `/r/${name}/about/rules`,
       auth: "app",
       cacheClass: "rules",
@@ -135,7 +305,7 @@ export class RedditApiAdapter implements RedditDataPort {
     options: PageOptions,
   ): Promise<ListingResult<Post>> {
     const path = listingPathForTarget(subredditTarget, feed);
-    const listing = await this.rest.getJson<RedditListing<RedditPostData>>({
+    const listing = await this.getJson<RedditListing<RedditPostData>>({
       path,
       auth: "app",
       cacheClass: "listing",
@@ -150,10 +320,16 @@ export class RedditApiAdapter implements RedditDataPort {
   async getThread(
     subreddit: string | undefined,
     postId: string,
-    options: { commentLimit?: number; commentDepth?: number; sort?: string },
+    options: {
+      commentLimit?: number;
+      commentDepth?: number;
+      sort?: string;
+      loadMore?: boolean;
+      moreChildrenIds?: readonly string[];
+    },
   ): Promise<Thread> {
     const sub = subreddit ?? "all";
-    const payload = await this.rest.getJson<RedditListing<unknown>[]>({
+    const payload = await this.getJson<RedditListing<unknown>[]>({
       path: `/r/${sub}/comments/${postId}`,
       auth: "app",
       cacheClass: "postDetail",
@@ -172,13 +348,100 @@ export class RedditApiAdapter implements RedditDataPort {
       throw new RedditError({ code: "NOT_FOUND", message: `Post ${postId} not found (it may be deleted or removed).` });
     }
     const commentListing = payload[1] as RedditListing<RedditCommentData>;
+    const allChildren = (commentListing?.data?.children ?? []) as Array<{ kind: string; data: unknown }>;
+    const maxDepth = options.commentDepth ?? 10;
     const { comments, omitted } = flattenComments(
-      (commentListing?.data?.children ?? []).filter((c) => c.kind === "t1"),
+      allChildren.filter((c) => c.kind === "t1") as Array<{ kind: string; data: RedditCommentData }>,
       postChild.data.name,
       0,
-      options.commentDepth ?? 10,
+      maxDepth,
     );
-    return { post: mapPost(postChild.data), comments, omittedCount: omitted };
+
+    // --- "more" placeholders (C2) -------------------------------------------
+    // Discovery happens on every call so the tool can surface an actionable
+    // continuation hint; network work only happens when explicitly requested.
+    const placeholders: MorePlaceholder[] = [];
+    collectMorePlaceholders(allChildren, placeholders);
+    const availableCount = placeholders.reduce((sum, placeholder) => sum + placeholder.count, 0);
+    const availableIds = uniqueIds(placeholders.flatMap((placeholder) => placeholder.ids)).slice(
+      0,
+      MAX_AVAILABLE_MORE_IDS,
+    );
+    const requestedIds = uniqueIds([
+      ...(options.moreChildrenIds ?? []),
+      ...(options.loadMore === true ? availableIds : []),
+    ]).slice(0, MAX_AVAILABLE_MORE_IDS);
+    const toLoad = requestedIds.slice(0, MAX_MORE_TOTAL);
+    const remainingIds =
+      requestedIds.length > 0 ? requestedIds.slice(toLoad.length) : availableIds.slice(0, MAX_AVAILABLE_MORE_IDS);
+
+    const loadedWire: RedditCommentData[] = [];
+    const parentById = new Map<string, string>();
+    // No recursion: at most MAX_MORE_BATCHES POSTs, and children returned here
+    // are never scanned for further placeholders inside this call.
+    for (let batch = 0; batch < MAX_MORE_BATCHES; batch += 1) {
+      const slice = toLoad.slice(batch * MAX_MORE_PER_BATCH, (batch + 1) * MAX_MORE_PER_BATCH);
+      if (slice.length === 0) break;
+      // postForm routes through RestClient (rate limiter, retries, timeout).
+      const response = await this.postForm<RedditMoreChildrenResponse>({
+        path: "/api/morechildren",
+        auth: "app",
+        cacheClass: "none",
+        form: {
+          api_type: "json",
+          link_id: postChild.data.name,
+          children: slice.join(","),
+          limit: slice.length,
+        },
+      });
+      const errors = response?.json?.errors ?? [];
+      if (errors.length > 0) {
+        // Curated message only — never echo raw Reddit error bodies.
+        throw new RedditError({
+          code: "VALIDATION",
+          message: `Reddit rejected the /api/morechildren request (${errors.length} field error(s)).`,
+        });
+      }
+      for (const thing of response?.json?.data?.things ?? []) {
+        if (thing.kind !== "t1" || !thing.data?.name) continue;
+        loadedWire.push(thing.data);
+        parentById.set(thing.data.name, thing.data.parent_id ?? postChild.data.name);
+      }
+    }
+
+    const located = new Map<string, LocatedComment>();
+    locateComments(comments, 0, located);
+    const seen = new Set<string>();
+    let attachedCount = 0;
+    for (const data of loadedWire) {
+      const child = mapLoadedComment(data, postChild.data.name);
+      if (seen.has(child.id) || located.has(child.id)) continue;
+      seen.add(child.id);
+      const parentId = parentById.get(child.id) ?? postChild.data.name;
+      const parent = located.get(parentId);
+      if (parent !== undefined) {
+        if (parent.depth + 1 < maxDepth) {
+          parent.node.replies.push(child);
+          located.set(child.id, { node: child, depth: parent.depth + 1 });
+          attachedCount += 1;
+        }
+      } else if (parentId === postChild.data.name) {
+        comments.push(child);
+        located.set(child.id, { node: child, depth: 0 });
+        attachedCount += 1;
+      }
+      // Unknown parent: consumed but not attached; still counted as omitted.
+    }
+
+    return {
+      post: mapPost(postChild.data),
+      comments,
+      omittedCount: Math.max(0, omitted + availableCount - attachedCount),
+      ...(remainingIds.length > 0
+        ? { moreChildrenIds: remainingIds, moreChildrenCount: remainingIds.length }
+        : {}),
+      ...(attachedCount > 0 ? { loadedMoreCount: attachedCount } : {}),
+    };
   }
 
   async searchPosts(input: {
@@ -189,7 +452,7 @@ export class RedditApiAdapter implements RedditDataPort {
     options: PageOptions;
   }): Promise<ListingResult<Post>> {
     const path = input.subreddit ? `/r/${input.subreddit}/search` : "/search";
-    const listing = await this.rest.getJson<RedditListing<RedditPostData>>({
+    const listing = await this.getJson<RedditListing<RedditPostData>>({
       path,
       auth: "app",
       cacheClass: "listing",
@@ -211,7 +474,7 @@ export class RedditApiAdapter implements RedditDataPort {
 
   async searchSubreddits(query: string, exact: boolean): Promise<SubredditSummary[]> {
     if (exact) {
-      const payload = await this.rest.getJson<{ names?: string[] }>({
+      const payload = await this.getJson<{ names?: string[] }>({
         path: "/api/search_reddit_names",
         auth: "app",
         cacheClass: "none",
@@ -228,7 +491,7 @@ export class RedditApiAdapter implements RedditDataPort {
         subscribed: null,
       }));
     }
-    const listing = await this.rest.getJson<RedditListing<RedditSubredditData>>({
+    const listing = await this.getJson<RedditListing<RedditSubredditData>>({
       path: "/subreddits/search",
       auth: "app",
       cacheClass: "listing",
@@ -238,7 +501,7 @@ export class RedditApiAdapter implements RedditDataPort {
   }
 
   async getUserProfile(username: string): Promise<UserSummary> {
-    const listing = await this.rest.getJson<RedditListing<RedditUserData>>({
+    const listing = await this.getJson<RedditListing<RedditUserData>>({
       path: `/user/${username}/about`,
       auth: "app",
       cacheClass: "user",
@@ -263,7 +526,7 @@ export class RedditApiAdapter implements RedditDataPort {
     kind: "submitted" | "comments" | "overview",
     options: PageOptions,
   ): Promise<ListingResult<UserContentItem>> {
-    const listing = await this.rest.getJson<RedditListing<RedditCommentData | RedditPostData>>({
+    const listing = await this.getJson<RedditListing<RedditCommentData | RedditPostData>>({
       path: `/user/${username}/${kind}`,
       auth: "app",
       cacheClass: "listing",
@@ -281,12 +544,12 @@ export class RedditApiAdapter implements RedditDataPort {
 
   async getMySaved(options: PageOptions): Promise<ListingResult<UserContentItem>> {
     // /user/{me}/saved requires the authenticated username for the path.
-    const me = await this.rest.getJson<RedditUserData>({
+    const me = await this.getJson<RedditUserData>({
       path: "/api/v1/me",
       auth: "user",
       cacheClass: "none",
     });
-    const listing = await this.rest.getJson<RedditListing<RedditCommentData | RedditPostData>>({
+    const listing = await this.getJson<RedditListing<RedditCommentData | RedditPostData>>({
       path: `/user/${me.name}/saved`,
       auth: "user",
       cacheClass: "none", // saved content is user-scoped; short TTL class "user" applies but stays user-keyed
@@ -302,7 +565,7 @@ export class RedditApiAdapter implements RedditDataPort {
 
   async getInbox(box: "inbox" | "unread" | "messages", options: PageOptions): Promise<ListingResult<MessageItem>> {
     const path = box === "messages" ? "/message/messages" : `/message/${box}`;
-    const listing = await this.rest.getJson<RedditListing<RedditMessageData>>({
+    const listing = await this.getJson<RedditListing<RedditMessageData>>({
       path,
       auth: "user",
       cacheClass: "none",
@@ -318,7 +581,7 @@ export class RedditApiAdapter implements RedditDataPort {
     options: FlairOption[];
     current: { id: string | undefined; text: string | undefined };
   }> {
-    const payload = await this.rest.postForm<RedditFlairSelectorResponse>({
+    const payload = await this.postForm<RedditFlairSelectorResponse>({
       path: `/r/${subreddit}/api/flairselector`,
       auth: "user",
       cacheClass: "none",
@@ -352,7 +615,10 @@ export class RedditApiAdapter implements RedditDataPort {
       nsfw: input.nsfw === true ? true : undefined,
       spoiler: input.spoiler === true ? true : undefined,
       sendreplies: input.sendReplies === false ? false : undefined,
-      resubmit: true,
+      // V1: Reddit's own duplicate-post protection stays active by default.
+      // Only an explicit `resubmit: true` overrides it, and the key is omitted
+      // entirely otherwise (never sent as the string "undefined").
+      ...(input.resubmit === true ? { resubmit: true } : {}),
     };
     const data = await this.rtJsonPost("/api/submit", form);
     const id = typeof data.id === "string" ? data.id : undefined;
@@ -446,7 +712,7 @@ export class RedditApiAdapter implements RedditDataPort {
   // -------------------------------------------------------------- moderation
 
   async getModeratedSubreddits(options: PageOptions): Promise<ListingResult<SubredditSummary>> {
-    const listing = await this.rest.getJson<RedditListing<RedditSubredditData>>({
+    const listing = await this.getJson<RedditListing<RedditSubredditData>>({
       path: "/subreddits/mine/moderator",
       auth: "user",
       cacheClass: "listing",
@@ -463,7 +729,7 @@ export class RedditApiAdapter implements RedditDataPort {
     view: "modqueue" | "reports" | "unmoderated" | "edited" | "spam",
     options: PageOptions,
   ): Promise<ListingResult<ModQueueItem>> {
-    const listing = await this.rest.getJson<RedditListing<RedditCommentData | RedditPostData>>({
+    const listing = await this.getJson<RedditListing<RedditCommentData | RedditPostData>>({
       path: `/r/${subreddit}/about/${view}`,
       auth: "user",
       cacheClass: "none",
@@ -485,7 +751,7 @@ export class RedditApiAdapter implements RedditDataPort {
     subreddit: string,
     options: PageOptions & { action?: string; mod?: string },
   ): Promise<ListingResult<ModLogEntry>> {
-    const listing = await this.rest.getJson<RedditListing<RedditModActionData>>({
+    const listing = await this.getJson<RedditListing<RedditModActionData>>({
       path: `/r/${subreddit}/about/log`,
       auth: "user",
       cacheClass: "none",
@@ -498,7 +764,7 @@ export class RedditApiAdapter implements RedditDataPort {
   }
 
   async getBannedUsers(subreddit: string, options: PageOptions): Promise<ListingResult<BannedUser>> {
-    const listing = await this.rest.getJson<RedditListing<RedditBannedUserData>>({
+    const listing = await this.getJson<RedditListing<RedditBannedUserData>>({
       path: `/r/${subreddit}/about/banned`,
       auth: "user",
       cacheClass: "none",
@@ -550,7 +816,7 @@ export class RedditApiAdapter implements RedditDataPort {
     subreddit: string,
     options: PageOptions & { state?: string },
   ): Promise<ListingResult<ModmailConversation>> {
-    const payload = await this.rest.getJson<RedditModmailConversationsResponse>({
+    const payload = await this.getJson<RedditModmailConversationsResponse>({
       path: "/api/mod/conversations",
       auth: "user",
       cacheClass: "none",
@@ -587,7 +853,7 @@ export class RedditApiAdapter implements RedditDataPort {
   }
 
   async replyModmail(conversationId: string, body: string, isInternal: boolean): Promise<ModmailReplyResult> {
-    const payload = await this.rest.postForm<RedditModmailConversationResponse>({
+    const payload = await this.postForm<RedditModmailConversationResponse>({
       path: `/api/mod/conversations/${conversationId}`,
       auth: "user",
       cacheClass: "none",
@@ -634,7 +900,7 @@ export class RedditApiAdapter implements RedditDataPort {
     form: Record<string, string | number | boolean | undefined>,
     emptyOk = false,
   ): Promise<Record<string, unknown>> {
-    const payload = await this.rest.postForm<RtJson | Record<string, never>>({
+    const payload = await this.postForm<RtJson | Record<string, never>>({
       path,
       auth: "user",
       cacheClass: "none",

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool, HUMAN_CONFIRMATION_NOTE } from "../define.js";
 import { BodyTextSchema, ThingIdSchema } from "../../util/validation.js";
 
 /** FR-03: edit own post/comment body (Appendix A.2). */
@@ -8,13 +8,13 @@ export const editContentTool = defineTool({
   title: "Edit own content",
   description:
     "Edits the body text of a post or comment authored by the authorised user. " +
-    "Safeguards: comment-edit rate cap, minimum 15s spacing, audit-logged.",
+    "Safeguards: comment-edit rate cap, minimum 15s spacing, audit-logged. " + HUMAN_CONFIRMATION_NOTE,
   domain: "write",
   gate: "write",
   requiresUserAuth: true,
   requiredScopes: ["edit"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  annotations: annotationsFor("toggle"),
   inputSchema: z.object({
     thing_id: ThingIdSchema.describe("Fullname of the post/comment to edit (t3_... or t1_...)"),
     text: BodyTextSchema.describe("New body text (Markdown)"),

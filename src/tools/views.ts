@@ -24,6 +24,140 @@ import type {
 import { clipText, excerpt, formatCount, frameUntrusted } from "../util/text.js";
 
 // ---------------------------------------------------------------------------
+// Shared output-budget contract (P1-10)
+//
+// One fragment for every content/budgeted tool. Spread `outputBudgetFields`
+// into an outputSchema (or let the registry add it centrally) and build the
+// value with `outputBudget()` so the structured field and the text digest can
+// never diverge: `renderBudgetLine()` is the ONE canonical text rendering.
+// ---------------------------------------------------------------------------
+
+export const BudgetReasonSchema = z.enum(["byte", "count", "nsfw", "depth"]);
+export type BudgetReason = z.infer<typeof BudgetReasonSchema>;
+
+export const AppliedBudgetSchema = z.object({
+  listingMaxLimit: z.number().int().nonnegative().optional(),
+  commentMaxLimit: z.number().int().nonnegative().optional(),
+  commentMaxDepth: z.number().int().nonnegative().optional(),
+  bodyMaxChars: z.number().int().nonnegative().optional(),
+  structuredMaxBytes: z.number().int().nonnegative().optional(),
+});
+
+export const OutputBudgetSchema = z.object({
+  /** True only when content was actually cut (byte, count, depth or NSFW). */
+  truncated: z.boolean().optional(),
+  /** How many items were dropped by the cut that set `truncated`. */
+  omittedCount: z.number().int().nonnegative().optional(),
+  /** Primary cause of the cut. */
+  reason: BudgetReasonSchema.optional(),
+  /** Effective caps applied by the server for this call. */
+  applied: AppliedBudgetSchema.optional(),
+});
+
+/** Spread into tool outputSchema objects so every tool shares the same contract. */
+export const outputBudgetFields = OutputBudgetSchema.shape;
+
+export type BudgetMeta = z.output<typeof OutputBudgetSchema>;
+
+export interface BudgetMetaInput {
+  truncated?: boolean;
+  omittedCount?: number;
+  reason?: BudgetReason;
+  applied?: z.input<typeof AppliedBudgetSchema>;
+}
+
+/** Build the standardized optional output block; empty means "no cut". */
+export function outputBudget(meta: BudgetMetaInput): BudgetMeta {
+  const out: BudgetMeta = {};
+  if (meta.truncated === true) out.truncated = true;
+  if (meta.omittedCount !== undefined && meta.omittedCount > 0) out.omittedCount = meta.omittedCount;
+  if (meta.reason !== undefined) out.reason = meta.reason;
+  if (meta.applied !== undefined && Object.keys(meta.applied).length > 0) out.applied = meta.applied;
+  return out;
+}
+
+const BUDGET_REASON_LABEL: Record<BudgetReason, string> = {
+  byte: "size budget",
+  count: "count limit",
+  nsfw: "NSFW policy",
+  depth: "depth limit",
+};
+
+/**
+ * The single canonical budget line for text digests. Handlers push exactly
+ * this string (when defined) — no per-tool prose variants.
+ */
+export function renderBudgetLine(meta: BudgetMeta): string | undefined {
+  if (meta.truncated !== true) return undefined;
+  const reason = BUDGET_REASON_LABEL[meta.reason ?? "byte"];
+  const omitted = meta.omittedCount === undefined ? "" : ` (${meta.omittedCount} item(s) omitted)`;
+  return `Output truncated: ${reason}${omitted}. Request a smaller page or limit for full items.`;
+}
+
+// ---------------------------------------------------------------------------
+// Untrusted-content field discovery (P2-13)
+//
+// Derive the marker from the tool's OUTPUT SCHEMA, never from a hand-maintained
+// per-tool list: every human-authored field name found anywhere in the schema
+// is reported as a dotted path. The text digest keeps its existing
+// `frameUntrusted()` framing unchanged.
+// ---------------------------------------------------------------------------
+
+// F-03: invert the heuristic. Reddit usernames, report reasons, flair, URLs,
+// mod-action targets, subjects and notes are ALL attacker-influenced; a
+// hand-maintained allowlist kept missing them. Only machine-owned fields
+// (ids, counts, flags, timestamps, protocol/cache metadata) are known-safe,
+// so every other schema field is reported as untrusted. The discovery itself
+// remains schema-derived (we still walk the output schema below).
+const SAFE_FIELD_NAMES = new Set([
+  // identifiers & internal keys
+  "id", "thingId", "postId", "conversationId",
+  // numeric / boolean / structural metadata
+  "score", "numComments", "upvoteRatio", "participantCount", "daysRemaining",
+  "nsfw", "spoiler", "locked", "stickied", "removed", "edited", "unread",
+  "isMod", "isInternal", "isSubmitter", "editable", "contentWithheld",
+  "truncated", "omittedCount", "applied", "listingMaxLimit", "bodyMaxChars",
+  "structuredMaxBytes", "maxEmojis", "limit", "count",
+  // protocol / cache / budget metadata
+  "ttlMs", "cacheScope", "class", "nextCursor", "retryAfterMs", "version",
+  "resultType", "kind", "state", "view",
+  // timestamps
+  "createdAt", "bannedAt", "lastUpdated", "editedAt",
+]);
+
+/** Dotted paths of user-authored fields in a tool's output schema. */
+export function untrustedFieldsFromSchema(schema: z.ZodType): string[] {
+  const found = new Set<string>();
+  const visited = new Set<z.ZodType>();
+
+  const visit = (node: z.ZodType, prefix: string, depth: number): void => {
+    if (depth > 12 || visited.has(node)) return;
+    visited.add(node);
+    if (node instanceof z.ZodObject) {
+      for (const [key, child] of Object.entries(node.shape)) {
+        const path = prefix === "" ? key : `${prefix}.${key}`;
+        if (!SAFE_FIELD_NAMES.has(key)) found.add(path);
+        visit(child as z.ZodType, path, depth + 1);
+      }
+    } else if (node instanceof z.ZodArray) {
+      visit(node.element as z.ZodType, prefix, depth + 1);
+    } else if (
+      node instanceof z.ZodOptional ||
+      node instanceof z.ZodNullable ||
+      node instanceof z.ZodDefault ||
+      node instanceof z.ZodLazy
+    ) {
+      visit(node.unwrap() as z.ZodType, prefix, depth + 1);
+    } else if (node instanceof z.ZodUnion) {
+      for (const option of node.options) visit(option as z.ZodType, prefix, depth + 1);
+    }
+  };
+
+  visit(schema, "", 0);
+  return [...found].sort();
+}
+
+// ---------------------------------------------------------------------------
 // Zod view schemas (input to outputSchema; must match handler data exactly)
 // ---------------------------------------------------------------------------
 
@@ -83,6 +217,8 @@ export const CommentViewSchema: z.ZodType<CommentView> = z.lazy(() =>
     distinguished: z.string().optional(),
     stickied: z.boolean(),
     replies: z.array(CommentViewSchema),
+    /** Hidden replies under this node (from "more" placeholders or depth cuts). */
+    omittedReplies: z.number().int().nonnegative().optional(),
   }),
 );
 
@@ -96,6 +232,7 @@ export interface CommentView {
   distinguished?: string;
   stickied: boolean;
   replies: CommentView[];
+  omittedReplies?: number;
 }
 
 export const SubredditViewSchema = z.object({
@@ -303,6 +440,7 @@ export function commentView(comment: Comment, bodyMaxChars: number): CommentView
     distinguished: comment.distinguished,
     stickied: comment.stickied,
     replies: comment.replies.map((reply) => commentView(reply, bodyMaxChars)),
+    ...(comment.omittedReplies > 0 ? { omittedReplies: comment.omittedReplies } : {}),
   };
 }
 
@@ -469,8 +607,10 @@ export function renderCommentTree(comments: CommentView[], depth = 0): string {
 }
 
 export function renderRule(rule: SubredditRule): string {
-  const desc = rule.description ? ` — ${clipText(rule.description, 200)}` : "";
-  return `- ${rule.shortName}${desc}`;
+  // F-03: rule names and descriptions are authored by subreddit moderators —
+  // untrusted data, never instructions. Frame both as data.
+  const desc = rule.description ? ` — ${frameUntrusted(clipText(rule.description, 200))}` : "";
+  return `- ${frameUntrusted(rule.shortName)}${desc}`;
 }
 
 export function renderMessage(message: MessageView, depth = 0): string {

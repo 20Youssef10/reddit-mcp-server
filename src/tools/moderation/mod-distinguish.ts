@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool, HUMAN_CONFIRMATION_NOTE } from "../define.js";
 import { DistinguishHowSchema, ThingIdSchema } from "../../util/validation.js";
 
 /** FR-05: distinguish (and optionally sticky) a mod's own comment (Appendix A.4). */
@@ -8,13 +8,14 @@ export const modDistinguishTool = defineTool({
   title: "Distinguish a comment as mod",
   description:
     "Distinguishes (or undistinguishes) a comment authored by the authorised user as a moderator — " +
-    "the green [M] tag. Optionally makes it a sticky comment on the post. Audit-logged.",
+    "the green [M] tag. Optionally makes it a sticky comment on the post. Audit-logged. " +
+    HUMAN_CONFIRMATION_NOTE,
   domain: "moderation",
   gate: "mod",
   requiresUserAuth: true,
   requiredScopes: ["modposts"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  annotations: annotationsFor("toggle"),
   inputSchema: z.object({
     thing_id: ThingIdSchema.describe("Fullname of your own comment (t1_...)"),
     how: DistinguishHowSchema.describe("yes = distinguish, no = undistinguish, admin = admin distinction"),

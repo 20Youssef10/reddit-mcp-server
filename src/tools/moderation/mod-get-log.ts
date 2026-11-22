@@ -8,8 +8,15 @@ import {
   UsernameSchema,
 } from "../../util/validation.js";
 import { decodeCursor, encodeCursor } from "../../util/pagination.js";
-import { modLogView, ModLogViewSchema } from "../views.js";
+import {
+  modLogView,
+  ModLogViewSchema,
+  outputBudget,
+  outputBudgetFields,
+  renderBudgetLine,
+} from "../views.js";
 import { applyByteBudget, jsonSize } from "../../services/budget.js";
+import { frameUntrusted } from "../../util/text.js";
 
 /** FR-05: moderator action log (Appendix A.4). */
 export const modGetLogTool = defineTool({
@@ -36,6 +43,7 @@ export const modGetLogTool = defineTool({
     subreddit: z.string(),
     entries: z.array(ModLogViewSchema),
     nextCursor: z.string().optional(),
+    ...outputBudgetFields,
   }),
   mutating: false,
   handler: async (input, ctx) => {
@@ -48,12 +56,39 @@ export const modGetLogTool = defineTool({
     });
     const views = result.items.map(modLogView);
     const budgeted = applyByteBudget(views, ctx.config.budgets.structuredMaxBytes, jsonSize);
-    const lines = budgeted.items.map(
-      (e) => `${e.createdAt} u/${e.mod} — ${e.action}${e.targetTitle ? ` on “${e.targetTitle}”` : ""}${e.details ? ` (${e.details})` : ""}`,
-    );
+    const budget = outputBudget({
+      truncated: budgeted.truncated,
+      omittedCount: views.length - budgeted.items.length,
+      reason: budgeted.truncated ? "byte" : undefined,
+      applied: {
+        listingMaxLimit: ctx.config.budgets.listingMaxLimit,
+        structuredMaxBytes: ctx.config.budgets.structuredMaxBytes,
+      },
+    });
+    const lines: string[] = [];
+    const budgetLine = renderBudgetLine(budget);
+    if (budgetLine !== undefined) lines.push(budgetLine);
+    if (budgeted.items.length === 0) {
+      lines.push("No mod log entries.");
+    } else {
+      lines.push(
+        ...budgeted.items.map((e) => {
+          // F-03: action/target/details come from Reddit data and can contain
+          // attacker-influenced text — frame each as untrusted data.
+          const target = e.targetTitle ? ` on ${frameUntrusted(e.targetTitle)}` : "";
+          const details = e.details ? ` (${frameUntrusted(e.details)})` : "";
+          return `${e.createdAt} u/${e.mod} — ${frameUntrusted(e.action)}${target}${details}`;
+        }),
+      );
+    }
     return {
-      data: { subreddit: input.subreddit, entries: budgeted.items, nextCursor: encodeCursor(result.after) },
-      text: lines.length === 0 ? "No mod log entries." : lines.join("\n"),
+      data: {
+        subreddit: input.subreddit,
+        entries: budgeted.items,
+        nextCursor: encodeCursor(result.after),
+        ...budget,
+      },
+      text: lines.join("\n"),
     };
   },
 });

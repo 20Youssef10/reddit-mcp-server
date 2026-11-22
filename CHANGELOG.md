@@ -33,11 +33,29 @@ research & planning report (`docs/research-and-plan.md`), Stages 0–5.
   to stderr with redaction; untrusted-content framing on all content tools.
 - LLM-optimised outputs: listing/comment budgets, `[truncated]` markers,
   omission notes, opaque pagination cursors, 32 KB structured-output budget.
-- `doctor` and `logout` CLI commands; `login` scope computation from gates.
-- Test suite: 232 tests (unit, protocol both eras, spawned-binary e2e,
-  opt-in live smoke) with 96.4% line / 86.1% branch coverage; official
-  MCP Inspector conformance verified (tools/list modern era + representative
-  tools/call).
+- `doctor`, `logout`, and `scopes` CLI commands; `login` scope computation
+  from gates. `scopes` probes `GET /api/v1/scopes` with the user token and
+  prints a stable, secret-free enumeration (the pending live scope probe).
+- Test suite: 330 tests across 22 files (unit, protocol both eras,
+  spawned-binary e2e, opt-in live suite) with measured 94.82% statement /
+  96.47% line / 85.92% branch coverage (branch gate ≥85%, margin 0.92 pp);
+  official MCP Inspector conformance verified (tools/list modern era +
+  representative tools/call).
+
+### Internal cleanup (Wave 3a)
+- Removed `src/http.ts` / `startHttpServer()` — dead Stage 6 throw-only stub
+  (G0 defers Stage 6; `MCP_TRANSPORT=http` already fails fast in `src/index.ts`).
+- Promoted `describeBudgets()` to live use: `doctor` now prints the active
+  listing/comment/body/output budgets.
+- Removed `formatUnixTime()` from `src/util/text.ts` — no remaining callers.
+- Removed the unused `_tokenManager2` parameter from `doctor`.
+
+### Live suite (Wave 3a)
+- Expanded the opt-in live suite from a single smoke file to **13 tests** across
+  read, write (submit/edit/delete), interactions, moderation and messages. New
+  opt-ins: `REDDIT_LIVE_MOD`, `REDDIT_LIVE_MESSAGE_RECIPIENT` and
+  `REDDIT_LIVE_READ_SUBREDDIT` (default `announcements`); each gated suite
+  registers as skipped until explicitly configured (see `.env.example`).
 
 ### Known limitations
 - The Reddit public Data API is being retired (unregistered apps from
@@ -50,3 +68,23 @@ research & planning report (`docs/research-and-plan.md`), Stages 0–5.
 - Fixtures are hand-authored from the canonical API shapes (no credentials
   were available for recording); the opt-in live suite validates against the
   real API.
+
+### Documentation & operations
+- Tool→scope mapping recorded in [docs/scope-matrix.md](docs/scope-matrix.md).
+  Every cell is tagged `source-only` (derived from each tool's declared
+  `requiredScopes`); no live verification has been performed.
+- [Token revocation & credential rotation runbook](docs/runbooks/token-revocation.md)
+  added, covering routine rotation and suspected compromise.
+
+### Live verification gaps
+No live Reddit credentials were available during implementation, so the
+following remain open and are tracked here rather than claimed as verified:
+
+- The tool→scope matrix in [docs/scope-matrix.md](docs/scope-matrix.md) is
+  `source-only`; the `modconfig` question (needed by
+  `reddit_mod_set_post_moderation` for NSFW/spoiler state) is derived from tool
+  specs, not confirmed against Reddit.
+- A live scope probe is pending. With real credentials, run:
+  `npm run build && node dist/cli.js scopes` (see the runbook and scope matrix
+  for interpretation). Compare the output against the matrix and upgrade cell
+  tags from `source-only` to `verified` with the probe date.

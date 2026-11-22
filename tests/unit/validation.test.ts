@@ -6,7 +6,12 @@ import {
   ThingIdSchema,
   UsernameSchema,
 } from "../../src/util/validation.js";
-import { decodeCursor, encodeCursor } from "../../src/util/pagination.js";
+import {
+  decodeCursor,
+  decodeMoreChildrenToken,
+  encodeCursor,
+  encodeMoreChildrenToken,
+} from "../../src/util/pagination.js";
 import { clipText, excerpt, formatCount } from "../../src/util/text.js";
 
 describe("input validation (plan §11.4)", () => {
@@ -72,6 +77,28 @@ describe("pagination cursors (FR-08)", () => {
   it("rejects garbage cursors with a clear error", () => {
     expect(() => decodeCursor("garbage!!!")).toThrow(/Invalid pagination cursor/);
     expect(() => decodeCursor(Buffer.from("nope").toString("base64url"))).toThrow(/Invalid pagination cursor/);
+  });
+
+  it("keeps legacy {v:1,a} cursors decodable", () => {
+    const legacy = Buffer.from(JSON.stringify({ v: 1, a: "t3_old" }), "utf8").toString("base64url");
+    expect(decodeCursor(legacy)).toBe("t3_old");
+  });
+
+  it("more-children tokens are a distinct kind and cannot be used as after cursors (C2)", () => {
+    const token = encodeMoreChildrenToken(["abc1", "abc2"]);
+    expect(token).toBeDefined();
+    expect(token).not.toContain("abc1"); // opaque
+    expect(decodeMoreChildrenToken(token)).toEqual(["abc1", "abc2"]);
+    expect(() => decodeCursor(token)).toThrow(/more-children continuation token/);
+    const after = encodeCursor("t3_abc123");
+    expect(() => decodeMoreChildrenToken(after)).toThrow(/Invalid more-children continuation token/);
+  });
+
+  it("hard-bounds the number of IDs a continuation token can carry", () => {
+    const many = Array.from({ length: 500 }, (_unused, i) => `id${i}`);
+    expect(decodeMoreChildrenToken(encodeMoreChildrenToken(many))).toHaveLength(200);
+    expect(encodeMoreChildrenToken([])).toBeUndefined();
+    expect(decodeMoreChildrenToken(undefined)).toBeUndefined();
   });
 });
 

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool, HUMAN_CONFIRMATION_NOTE } from "../define.js";
 import { BodyTextSchema, SubredditNameSchema, TitleSchema } from "../../util/validation.js";
 
 /** FR-03: submit a text or link post (Appendix A.2; safeguard cap: 5/hour). */
@@ -9,13 +9,14 @@ export const submitPostTool = defineTool({
   description:
     "Submits a text (self) or link post to a subreddit on behalf of the authorised user. " +
     "Safeguards: max 5 posts/hour, minimum 15s between content-creating actions, audit-logged. " +
-    "Confirm the target subreddit and title with the human before calling.",
+    "Confirm the target subreddit and title with the human before calling. " +
+    HUMAN_CONFIRMATION_NOTE,
   domain: "write",
   gate: "write",
   requiresUserAuth: true,
   requiredScopes: ["submit"],
   profile: "standard",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  annotations: annotationsFor("create"),
   inputSchema: z
     .object({
       subreddit: SubredditNameSchema.describe("Target subreddit"),
@@ -27,6 +28,10 @@ export const submitPostTool = defineTool({
       nsfw: z.boolean().optional().describe("Mark the post 18+"),
       spoiler: z.boolean().optional().describe("Mark the post as a spoiler"),
       send_replies: z.boolean().optional().describe("Send inbox replies for the post (default true)"),
+      resubmit: z
+        .boolean()
+        .optional()
+        .describe("Explicitly bypass Reddit's duplicate-post protection (default false — protection active)"),
     })
     .refine((v) => (v.kind === "self" ? v.text !== undefined : v.url !== undefined), "kind=self requires text; kind=link requires url"),
   outputSchema: z.object({
@@ -46,6 +51,7 @@ export const submitPostTool = defineTool({
       nsfw: input.nsfw,
       spoiler: input.spoiler,
       sendReplies: input.send_replies,
+      resubmit: input.resubmit,
     });
     return {
       data: { thingId: ref.thingId, url: ref.url },

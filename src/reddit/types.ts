@@ -65,6 +65,8 @@ export interface RedditCommentData {
   edited?: boolean | number;
   replies?: RedditListing<RedditCommentData> | string | null; // "" when collapsed
   link_id: string;
+  /** Parent fullname (t1_... or t3_...); present on /api/morechildren things. */
+  parent_id?: string;
   permalink: string;
   subreddit: string;
   is_submitter?: boolean;
@@ -74,6 +76,26 @@ export interface RedditCommentData {
   collapsed?: boolean;
   locked?: boolean;
   banned_by?: string | null;
+}
+
+/** "more" placeholder returned inside a comment replies listing. */
+export interface RedditMoreData {
+  id: string;
+  name?: string;
+  /** Parent fullname: t3_post for top-level, t1_comment otherwise. */
+  parent_id: string;
+  /** Total number of hidden replies Reddit reports under this placeholder. */
+  count?: number;
+  /** Base36 IDs to send to /api/morechildren (may be a subset of `count`). */
+  children: string[];
+}
+
+/** /api/morechildren response: json.data.things contains t1 comment things. */
+export interface RedditMoreChildrenResponse {
+  json?: {
+    errors?: Array<[string, string, string]>;
+    data?: { things?: Array<{ kind: string; data: RedditCommentData }> };
+  };
 }
 
 /** t2 — account */

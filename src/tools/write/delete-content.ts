@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool } from "../define.js";
 import { ThingIdSchema } from "../../util/validation.js";
 
 /**
@@ -19,7 +19,7 @@ export const deleteContentTool = defineTool({
   requiresUserAuth: true,
   requiredScopes: ["edit"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  annotations: annotationsFor("remove"),
   inputSchema: z.object({
     thing_id: ThingIdSchema.describe("Fullname of the post/comment to delete"),
     confirm: z.literal(true).describe("Must be true — signals explicit human confirmation of this irreversible action"),

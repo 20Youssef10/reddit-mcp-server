@@ -9,7 +9,6 @@ import {
   clipText,
   excerpt,
   formatCount,
-  formatUnixTime,
   frameUntrusted,
 } from "../../src/util/text.js";
 import {
@@ -274,12 +273,6 @@ describe("text util branches", () => {
     expect(formatCount(-1_500)).toBe("-1.5k");
     expect(formatCount(10_000)).toBe("10k");
     expect(formatCount(999)).toBe("999");
-  });
-
-  it("formatUnixTime guards zero and undefined", () => {
-    expect(formatUnixTime(0)).toBeUndefined();
-    expect(formatUnixTime(undefined)).toBeUndefined();
-    expect(formatUnixTime(1_760_000_000)).toContain("2025");
   });
 
   it("frameUntrusted handles empty and whitespace content", () => {

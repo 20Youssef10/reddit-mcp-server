@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NsfwPolicyService } from "../../src/services/nsfw.js";
-import { SafeguardService } from "../../src/services/safeguards.js";
+import {
+  SafeguardService,
+  createFileSafeguardStorage,
+  type SafeguardStorage,
+} from "../../src/services/safeguards.js";
 import { ResponseCache } from "../../src/services/cache.js";
-import { AuditLogger } from "../../src/services/audit.js";
+import { AuditLogger, type AuditEntry } from "../../src/services/audit.js";
 import { loadConfig } from "../../src/config/index.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { promises as fsp } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -97,6 +101,100 @@ describe("write safeguards (FR-14)", () => {
     advance(3_600_000);
     expect(() => service.check("post")).not.toThrow();
   });
+
+  describe("durable persistence (H4)", () => {
+    function memoryStore(): SafeguardStorage {
+      let contents: string | undefined;
+      return {
+        read: () => contents,
+        write: (value) => {
+          contents = value;
+        },
+      };
+    }
+
+    it("a new service reading the same file rejects an immediate second post (spacing survives restart)", () => {
+      let now = 1_000_000;
+      const settings = loadConfig({}).safeguards;
+      const store = memoryStore();
+      const first = new SafeguardService(settings, () => now, store);
+      first.check("post");
+      first.record("post");
+      now += 5_000;
+      const restarted = new SafeguardService(settings, () => now, store);
+      expect(() => restarted.check("post")).toThrow(/minimum interval/);
+    });
+
+    it("hourly caps survive restart", () => {
+      let now = 1_000_000;
+      const settings = loadConfig({}).safeguards;
+      const store = memoryStore();
+      const first = new SafeguardService(settings, () => now, store);
+      for (let i = 0; i < 5; i += 1) {
+        first.check("post");
+        first.record("post");
+        now += 20_000;
+      }
+      const restarted = new SafeguardService(settings, () => now, store);
+      expect(() => restarted.check("post")).toThrow(/hourly cap reached for posts \(5\/h\)/);
+      expect(() => restarted.check("comment")).not.toThrow();
+    });
+
+    it("prunes entries older than one hour on load", () => {
+      let now = 1_000_000;
+      const settings = loadConfig({}).safeguards;
+      const store = memoryStore();
+      const first = new SafeguardService(settings, () => now, store);
+      first.record("post");
+      now += 3_600_001;
+      const restarted = new SafeguardService(settings, () => now, store);
+      expect(() => restarted.check("post")).not.toThrow();
+    });
+
+    it("corrupt file fails open with one loud error and keeps serving", () => {
+      const settings = loadConfig({}).safeguards;
+      const store = memoryStore();
+      store.write("{ this is not json");
+      const onError = vi.fn();
+      const service = new SafeguardService(settings, () => 1_000_000, store, onError);
+      expect(service.persistenceDegraded).toBe(true);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(() => service.check("post")).not.toThrow();
+    });
+
+    it("a failed persist never breaks an otherwise successful mutation", () => {
+      const settings = loadConfig({}).safeguards;
+      const store: SafeguardStorage = {
+        read: () => undefined,
+        write: () => {
+          throw new Error("disk full");
+        },
+      };
+      const onError = vi.fn();
+      const service = new SafeguardService(settings, () => 1_000_000, store, onError);
+      expect(() => service.record("post")).not.toThrow();
+      expect(service.persistenceDegraded).toBe(true);
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it("file-backed store writes 0600 JSON with no secrets", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "safeguard-file-"));
+      try {
+        const file = path.join(dir, "safeguards.json");
+        const store = createFileSafeguardStorage(file);
+        const service = new SafeguardService(loadConfig({}).safeguards, () => 1_000_000, store);
+        service.record("post");
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+        const contents = readFileSync(file, "utf8");
+        expect(contents).toContain("lastMutationAt");
+        expect(contents.toLowerCase()).not.toContain("token");
+        expect(contents.toLowerCase()).not.toContain("secret");
+        expect(contents.toLowerCase()).not.toContain("password");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
 });
 
 describe("response cache (FR-15)", () => {
@@ -116,6 +214,16 @@ describe("response cache (FR-15)", () => {
     const cache = new ResponseCache(settings, () => 0);
     cache.set("listing", "user:https://x/saved", { private: true });
     expect(cache.get("listing", "app:https://x/saved")).toBeUndefined();
+  });
+
+  it("invalidateUserScoped drops only user: keys and leaves app: keys intact (H1)", () => {
+    const cache = new ResponseCache(settings, () => 0);
+    cache.set("listing", "user:https://x/subreddits/mine/subscriber", { stale: true });
+    cache.set("listing", "app:https://x/r/test/hot", { fresh: true });
+    expect(cache.get("listing", "user:https://x/subreddits/mine/subscriber")).toBeDefined();
+    cache.invalidateUserScoped();
+    expect(cache.get("listing", "user:https://x/subreddits/mine/subscriber")).toBeUndefined();
+    expect(cache.get("listing", "app:https://x/r/test/hot")).toEqual({ fresh: true });
   });
 
   it("evicts LRU beyond maxEntries", () => {
@@ -179,15 +287,40 @@ describe("audit log (FR-17)", () => {
     }
   });
 
-  it("disables itself silently on write failure (audit never breaks a tool call)", async () => {
+  it("reports every append failure without disabling itself (fail-open, observable — H3)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "audit-fail-"));
     try {
       const blocker = path.join(dir, "blocker");
       await fsp.writeFile(blocker, "i am a file, not a directory", "utf8");
-      const audit = new AuditLogger(path.join(blocker, "audit.jsonl"), true);
+      const failures: Array<{ error: Error; entry: AuditEntry }> = [];
+      const audit = new AuditLogger(path.join(blocker, "audit.jsonl"), true, (error, entry) => {
+        failures.push({ error, entry });
+      });
+      const entry: AuditEntry = {
+        timestamp: "now",
+        tool: "t",
+        user: "u",
+        arguments: {},
+        outcome: "success",
+      };
+      await expect(audit.record(entry)).resolves.toBe(false);
+      await expect(audit.record(entry)).resolves.toBe(false);
+      // Still enabled: the second mutation's append was attempted too.
+      expect(failures).toHaveLength(2);
+      expect(failures[0]!.entry).toBe(entry);
+      expect(failures[0]!.error).toBeInstanceOf(Error);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns true on a successful append", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "audit-ok-"));
+    try {
+      const audit = new AuditLogger(path.join(dir, "audit.jsonl"), true);
       await expect(
         audit.record({ timestamp: "now", tool: "t", user: "u", arguments: {}, outcome: "success" }),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

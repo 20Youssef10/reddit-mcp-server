@@ -9,12 +9,16 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit �
 
 > **Platform warning (read this first).** Reddit is retiring the public Data API: new access requests closed 2026-10-31, unregistered apps start losing access **2027-01-12**, and all remaining public Data API access ends **March 2027**. This server is built on that API. Confirm your Reddit app is registered under the Responsible Builder Policy process before relying on it. The architecture isolates Reddit behind a swappable port/adapter so the data source can be replaced when that happens (see `docs/architecture.md`).
 
+## Prerequisites
+
+- **Node.js 22 LTS** (`node >= 22`, per `engines` in `package.json`). Older Node releases are not supported.
+
 ## Quick start
 
 ```bash
 npm install
 npm run build
-npm test          # 232 tests; add -- --coverage for the coverage report
+npm test          # 330 tests across 22 files; add -- --coverage for the coverage report
 ```
 
 Configure credentials (from https://www.reddit.com/prefs/apps):
@@ -60,6 +64,17 @@ Without credentials the server still starts and lists its read tools; every call
 | NSFW content | `ask` (default) / `never` / `always` policy; listings filter with omission notes, detail tools withhold bodies until `allow_nsfw: true` |
 | Prompt injection | All Reddit content is returned as quoted, clearly-bounded **data**; tool descriptions carry a standing untrusted-content warning; output budgets cap context-window usage |
 | Secrets | Redaction on every log path; fault-injection tests assert zero secret leakage |
+
+Credentials can be rotated or fully revoked at any time — see the
+[token revocation & credential rotation runbook](docs/runbooks/token-revocation.md)
+for both routine rotation and suspected-compromise procedures (logout, env
+override removal, Reddit-side revocation, client-secret rotation, `doctor`
+verification, and audit-log review). No command in that runbook prints a secret.
+
+The tool→scope mapping in [docs/scope-matrix.md](docs/scope-matrix.md) is currently
+**source-derived** (from each tool's declared `requiredScopes`); a live scope
+probe with real credentials is still pending. Run `npm run build && node dist/cli.js scopes`
+to enumerate Reddit's advertised scopes once credentials are available.
 
 **Residual risks, stated honestly**
 
@@ -143,12 +158,14 @@ npm run inspect  # official MCP Inspector: tools/list over the modern protocol e
 npm run test:live  # opt-in live suite: REDDIT_LIVE_TESTS=1 with real credentials
 ```
 
-Test architecture (see `docs/architecture.md`): fixtures replay Reddit's wire format through an injected fetch implementation; protocol tests drive the real `serveStdio` path over in-memory transports in **both protocol eras**; the e2e suite spawns the built binary over real stdio. Coverage gates: ≥90% lines, ≥85% branches (current: 96.4% / 86.1%).
+Test architecture (see `docs/architecture.md`): fixtures replay Reddit's wire format through an injected fetch implementation; protocol tests drive the real `serveStdio` path over in-memory transports in **both protocol eras**; the e2e suite spawns the built binary over real stdio. Coverage gates: ≥90% lines, ≥85% branches (measured: 94.82% statements, 96.47% lines, 85.92% branches — the branch figure clears its gate by only 0.92 pp).
 
 ## Documentation
 
 - [docs/research-and-plan.md](docs/research-and-plan.md) — the full research & planning report this implementation follows
 - [docs/architecture.md](docs/architecture.md) — architecture, design decisions, deviations, Stage 6 (HTTP) plan
+- [docs/scope-matrix.md](docs/scope-matrix.md) — tool→scope mapping (source-derived; live probe pending)
+- [docs/runbooks/token-revocation.md](docs/runbooks/token-revocation.md) — routine rotation & suspected-compromise procedures
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## License

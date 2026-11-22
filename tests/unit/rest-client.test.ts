@@ -166,6 +166,27 @@ describe("RestClient", () => {
     ).rejects.toMatchObject({ code: "SCOPE_MISSING", scope: "modlog" });
   });
 
+  it("threads gate and requiredScopes into the 403 error context", async () => {
+    const { client } = setup([
+      { method: "POST", match: "/api/subscribe", status: 403, body: {} },
+    ]);
+    const error = (await client
+      .postForm({
+        path: "/api/subscribe",
+        auth: "user",
+        cacheClass: "none",
+        form: {},
+        scopeOnDeny: "subscribe",
+        gate: "interactions",
+        requiredScopes: ["subscribe"],
+      })
+      .catch((e: unknown) => e)) as { code: string; gate?: string; requiredScopes?: readonly string[]; message: string };
+    expect(error.code).toBe("SCOPE_MISSING");
+    expect(error.gate).toBe("interactions");
+    expect(error.requiredScopes).toEqual(["subscribe"]);
+    expect(error.message).not.toContain("secret");
+  });
+
   it("maps timeouts to UNAVAILABLE after retries", async () => {
     const mock = createMockHttp([
       {

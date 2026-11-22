@@ -17,7 +17,15 @@ describe("loadConfig", () => {
     expect(config.redirectUri).toBe("http://localhost:8888/callback");
     expect(config.transport).toBe("stdio");
     expect(config.logLevel).toBe("info");
+    expect(config.safeguardFile).toBe("~/.config/reddit-mcp-server/safeguards.json");
     expect(config.clientId).toBeUndefined();
+    expect("liveTestsEnabled" in config).toBe(false);
+  });
+
+  it("accepts REDDIT_SAFEGUARD_FILE override", () => {
+    expect(loadConfig({ REDDIT_SAFEGUARD_FILE: "/tmp/custom-safeguards.json" }).safeguardFile).toBe(
+      "/tmp/custom-safeguards.json",
+    );
   });
 
   it("parses booleans, integers, and gates", () => {

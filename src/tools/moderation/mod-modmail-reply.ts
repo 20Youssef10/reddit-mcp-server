@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool, HUMAN_CONFIRMATION_NOTE } from "../define.js";
 import { BodyTextSchema } from "../../util/validation.js";
 
 /** FR-05: reply to a modmail conversation (Appendix A.4). */
@@ -8,15 +8,18 @@ export const modModmailReplyTool = defineTool({
   title: "Reply to modmail",
   description:
     "Replies to a new-modmail conversation in a subreddit the authorised user moderates. " +
-    "With is_internal=true the reply is visible to moderators only (never sent to the user). Audit-logged.",
+    "With is_internal=true the reply is visible to moderators only (never sent to the user). Audit-logged. " +
+    HUMAN_CONFIRMATION_NOTE,
   domain: "moderation",
   gate: "mod",
   requiresUserAuth: true,
   requiredScopes: ["modmail"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  annotations: annotationsFor("create"),
   inputSchema: z.object({
-    conversation_id: z.string().min(1).max(64).describe("Modmail conversation id from reddit_mod_modmail_list"),
+    // F-06: strict charset — the adapter interpolates this into a URL path,
+    // and `new URL()` normalizes `..`, so '..' / '/' / etc. must be rejected.
+    conversation_id: z.string().regex(/^[A-Za-z0-9]{1,64}$/).describe("Modmail conversation id from reddit_mod_modmail_list"),
     body: BodyTextSchema.describe("Reply body (Markdown)"),
     is_internal: z.boolean().optional().describe("Post as a moderator-only internal note (default false)"),
   }),

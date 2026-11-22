@@ -3,6 +3,7 @@ import { defineTool } from "../define.js";
 import { CursorSchema, ListingLimitSchema, SubredditNameSchema } from "../../util/validation.js";
 import { decodeCursor, encodeCursor } from "../../util/pagination.js";
 import { bannedUserView, BannedUserViewSchema } from "../views.js";
+import { frameUntrusted } from "../../util/text.js";
 
 /** FR-05: banned users list (Appendix A.4; scope verify-marked). */
 export const modGetBannedTool = defineTool({
@@ -37,7 +38,8 @@ export const modGetBannedTool = defineTool({
     const views = result.items.map(bannedUserView);
     const lines = views.map(
       (u) =>
-        `- u/${u.username}${u.daysRemaining !== undefined ? ` (${u.daysRemaining}d left)` : " (permanent)"}${u.note ? ` — ${u.note}` : ""}`,
+        // F-03: ban notes are moderator-authored free text — frame as data.
+        `- u/${u.username}${u.daysRemaining !== undefined ? ` (${u.daysRemaining}d left)` : " (permanent)"}${u.note ? ` — ${frameUntrusted(u.note)}` : ""}`,
     );
     return {
       data: { subreddit: input.subreddit, users: views, nextCursor: encodeCursor(result.after) },

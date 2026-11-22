@@ -91,8 +91,14 @@ export interface Comment {
 export interface Thread {
   post: Post;
   comments: Comment[];
-  /** Comments present in the tree beyond what the adapter was asked to fetch. */
+  /** Comments still not present in the tree (depth cuts + unloaded "more" children). */
   omittedCount: number;
+  /** Remaining /api/morechildren IDs, capped; encode as an opaque continuation token. */
+  moreChildrenIds?: string[];
+  /** Number of further comments the continuation can load. */
+  moreChildrenCount?: number;
+  /** How many comments /api/morechildren actually added to this tree. */
+  loadedMoreCount?: number;
 }
 
 export interface UserSummary {
@@ -206,6 +212,8 @@ export interface SubmitPostInput {
   nsfw?: boolean;
   spoiler?: boolean;
   sendReplies?: boolean;
+  /** Explicitly bypass Reddit's duplicate-post protection (default: do not). */
+  resubmit?: boolean;
 }
 
 export interface ContentRef {
@@ -239,7 +247,15 @@ export interface RedditDataPort {
   getThread(
     subreddit: string | undefined,
     postId: string,
-    options: { commentLimit?: number; commentDepth?: number; sort?: CommentSort },
+    options: {
+      commentLimit?: number;
+      commentDepth?: number;
+      sort?: CommentSort;
+      /** Opt in to loading "more" placeholders via /api/morechildren. */
+      loadMore?: boolean;
+      /** Continuation IDs decoded from a previous moreChildren token. */
+      moreChildrenIds?: readonly string[];
+    },
   ): Promise<Thread>;
   searchPosts(input: {
     query: string;

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool } from "../define.js";
 import { BanDurationDaysSchema, SubredditNameSchema, UsernameSchema } from "../../util/validation.js";
 
 /**
@@ -19,7 +19,7 @@ export const modBanUserTool = defineTool({
   requiresUserAuth: true,
   requiredScopes: ["modcontributors"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  annotations: annotationsFor("remove"),
   inputSchema: z.object({
     subreddit: SubredditNameSchema.describe("Subreddit you moderate"),
     username: UsernameSchema.describe("User to ban"),

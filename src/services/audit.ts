@@ -4,7 +4,7 @@
  * Supports the Responsible Builder Policy's transparency clause.
  */
 
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { expandHome } from "../reddit/auth.js";
 
@@ -21,24 +21,48 @@ export interface AuditEntry {
 
 export class AuditLogger {
   private readonly filePath: string;
-  private enabled: boolean;
+  private readonly enabled: boolean;
+  private readonly onFailure?: (error: Error, entry: AuditEntry) => void;
 
-  constructor(filePath: string, enabled: boolean) {
+  constructor(
+    filePath: string,
+    enabled: boolean,
+    onFailure?: (error: Error, entry: AuditEntry) => void,
+  ) {
     this.filePath = expandHome(filePath);
     // The audit log is on whenever any mutating tool can exist.
     this.enabled = enabled;
+    this.onFailure = onFailure;
   }
 
-  async record(entry: AuditEntry): Promise<void> {
-    if (!this.enabled) return;
+  /**
+   * Append one JSONL entry. Always fail-open: a write problem never throws and
+   * never disables the logger — the next mutation still attempts an append.
+   * Returns true on success, false on failure so the caller can emit exactly
+   * one structured ERROR log per failed append (without args or secrets).
+   */
+  async record(entry: AuditEntry): Promise<boolean> {
+    if (!this.enabled) return true;
     const line = `${JSON.stringify(entry)}\n`;
     try {
-      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-      await fs.appendFile(this.filePath, line, { encoding: "utf8", mode: 0o600 });
-    } catch {
-      // Audit failures must never break the tool call; the error path is
-      // logged by the caller (pino) without secrets.
-      this.enabled = false;
+      // F-07: create the parent dir 0700 (mode applies to newly created dirs).
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      // F-07: O_NOFOLLOW refuses to append through a symlink; opening with
+      // 0600 creates a new file privately, and chmod on EVERY open repairs an
+      // existing file that was left with looser permissions (mirrors auth.ts).
+      const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+      const handle = await fs.open(this.filePath, flags, 0o600);
+      try {
+        await handle.chmod(0o600);
+        await handle.write(line);
+      } finally {
+        await handle.close();
+      }
+      return true;
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      this.onFailure?.(error, entry);
+      return false;
     }
   }
 }

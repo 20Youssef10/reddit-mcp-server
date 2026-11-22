@@ -84,7 +84,8 @@ export interface AppConfig {
   logLevel: string;
   authFilePath: string;
   auditLogPath: string;
-  liveTestsEnabled: boolean;
+  /** Durable write-safeguard state (0600 JSON). */
+  safeguardFile: string;
 }
 
 export class ConfigError extends Error {
@@ -96,6 +97,7 @@ export class ConfigError extends Error {
 
 const DEFAULT_AUTH_FILE = "~/.config/reddit-mcp-server/auth.json";
 const DEFAULT_AUDIT_LOG = "~/.config/reddit-mcp-server/audit.jsonl";
+const DEFAULT_SAFEGUARD_FILE = "~/.config/reddit-mcp-server/safeguards.json";
 
 function parseBoolean(value: string | undefined, name: string): boolean {
   if (value === undefined || value === "") return false;
@@ -231,7 +233,7 @@ export function loadConfig(
     logLevel: env.LOG_LEVEL?.trim() || "info",
     authFilePath: options.authFilePath ?? env.REDDIT_AUTH_FILE?.trim() ?? DEFAULT_AUTH_FILE,
     auditLogPath: options.auditLogPath ?? env.REDDIT_AUDIT_LOG?.trim() ?? DEFAULT_AUDIT_LOG,
-    liveTestsEnabled: parseBoolean(env.REDDIT_LIVE_TESTS, "REDDIT_LIVE_TESTS"),
+    safeguardFile: env.REDDIT_SAFEGUARD_FILE?.trim() || DEFAULT_SAFEGUARD_FILE,
   };
 }
 

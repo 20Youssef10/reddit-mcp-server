@@ -1,12 +1,40 @@
 {
   "name": "reddit-mcp-server",
   "version": "1.0.0",
-  "description": "Model Context Protocol server for Reddit \u2014 read, write, interaction and moderation tools, built on the official TypeScript SDK (MCP 2026-07-28 era).",
+  "description": "Model Context Protocol server for Reddit — read, write, interaction and moderation tools, built on the official TypeScript SDK (MCP 2026-07-28 era).",
   "type": "module",
   "license": "MIT",
-  "private": true,
+  "private": false,
+  "author": "20Youssef10",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/20Youssef10/reddit-mcp-server.git"
+  },
+  "homepage": "https://github.com/20Youssef10/reddit-mcp-server#readme",
+  "bugs": {
+    "url": "https://github.com/20Youssef10/reddit-mcp-server/issues"
+  },
+  "keywords": [
+    "reddit",
+    "mcp",
+    "model-context-protocol",
+    "typescript",
+    "stdio",
+    "tools",
+    "reddit-api"
+  ],
+  "files": [
+    "dist/**",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22 <23"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "bin": {
     "reddit-mcp-server": "dist/index.js",
@@ -15,17 +43,25 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:clean": "rm -rf dist && npm run build",
     "check": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint .",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:live": "REDDIT_LIVE_TESTS=1 vitest run tests/live",
+    "bench": "vitest bench --run",
+    "bench:overhead": "vitest bench --run tests/bench/tool-overhead.bench.ts",
+    "bench:limiter": "vitest bench --run tests/bench/rate-limit.bench.ts",
+    "bench:ci": "vitest bench --run && node scripts/check-bench-budget.mjs",
+    "checksums": "node scripts/generate-checksums.mjs",
     "start": "node dist/index.js",
     "login": "node dist/cli.js login",
     "doctor": "node dist/cli.js doctor",
     "logout": "node dist/cli.js logout",
-    "inspect": "npx -y @modelcontextprotocol/inspector --cli node dist/index.js --protocol-era modern --method tools/list",
-    "docs:tools": "node scripts/generate-tool-docs.mjs"
+    "inspect": "mcp-inspector --cli node dist/index.js --protocol-era modern --method tools/list",
+    "inspect:call": "mcp-inspector --cli node dist/index.js --protocol-era modern --method tools/call --tool-name reddit_get_subreddit --tool-arg subreddit=announcements",
+    "docs:tools": "node scripts/generate-tool-docs.mjs",
+    "prepublishOnly": "npm run check && npm run lint && npm run build:clean && npm test"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
@@ -35,6 +71,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/inspector": "2.16.0",
     "@types/node": "^24.19.2",
     "@vitest/coverage-v8": "^5.1.1",
     "eslint": "^10.15.0",

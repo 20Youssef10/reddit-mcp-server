@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { ALL_TOOLS, isToolAvailable, orderTools, selectTools } from "../../src/tools/registry.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { ALL_TOOLS, isToolAvailable, orderTools, registerTools, selectTools } from "../../src/tools/registry.js";
+import { RedditError } from "../../src/reddit/errors.js";
+import type { ToolContext } from "../../src/tools/define.js";
 
 const noGates = { write: false, interactions: false, messages: false, mod: false };
 const allGates = { write: true, interactions: true, messages: true, mod: true };
@@ -220,5 +223,123 @@ describe("tool registry (§10.7, FR-16)", () => {
     expect(
       isToolAvailable(tool, { profile: "full", gates: allGates, userAuthAvailable: true, grantedScopes: ["read"] }),
     ).toBe(false);
+  });
+});
+
+describe("runtime error enrichment (H2) and mutation cache behaviour (H1)", () => {
+  function makeCtx() {
+    const cache = { invalidateUserScoped: vi.fn() };
+    const audit = { record: vi.fn().mockResolvedValue(true) };
+    const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const ctx = {
+      reddit: {
+        vote: async () => {
+          throw new RedditError({ code: "SCOPE_MISSING", message: "Reddit denied the request", scope: "vote" });
+        },
+      },
+      cache,
+      audit,
+      safeguards: { check: vi.fn(), record: vi.fn() },
+      requestScope: { requiredScopes: [] as string[] },
+      logger,
+    } as unknown as ToolContext;
+    return { ctx, cache, audit, logger };
+  }
+
+  it("pre-handler gate rejection returns a GATE_DISABLED envelope with an env-var hint (H5)", async () => {
+    const { ctx } = makeCtx();
+    const server = new McpServer({ name: "t", version: "1" });
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_vote")!;
+    const [registered] = registerTools(server, [spec], ctx, {
+      profile: "full",
+      gates: { write: false, interactions: false, messages: false, mod: false },
+      userAuthAvailable: true,
+    });
+    const result = (await registered!.handler({} as never, {} as never)) as {
+      isError?: boolean;
+      resultType?: string;
+      _meta?: Record<string, Record<string, unknown>>;
+      content: Array<{ text: string }>;
+    };
+    expect(result.isError).toBe(true);
+    expect(result.resultType).toBe("complete");
+    expect(result.content[0]!.text).toContain("gate is off");
+    const meta = result._meta?.["reddit.error"];
+    expect(meta?.code).toBe("GATE_DISABLED");
+    expect(meta?.gate).toBe("interactions");
+    expect(meta?.hint).toContain("REDDIT_ENABLE_INTERACTIONS");
+    expect(JSON.stringify(meta)).not.toMatch(/secret|token|password/i);
+  });
+
+  it("pre-handler auth rejection returns an AUTH_REQUIRED envelope with a login hint (H5)", async () => {
+    const { ctx } = makeCtx();
+    const server = new McpServer({ name: "t", version: "1" });
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_vote")!;
+    const [registered] = registerTools(server, [spec], ctx, {
+      profile: "full",
+      gates: { write: false, interactions: true, messages: false, mod: false },
+      userAuthAvailable: false,
+    });
+    const result = (await registered!.handler({} as never, {} as never)) as {
+      isError?: boolean;
+      _meta?: Record<string, Record<string, unknown>>;
+      content: Array<{ text: string }>;
+    };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("npm run login");
+    expect(result._meta?.["reddit.error"]?.code).toBe("AUTH_REQUIRED");
+    expect(result._meta?.["reddit.error"]?.hint).toContain("npm run login");
+  });
+
+  it("unexpected internal errors get an INTERNAL envelope without leaking internals (H5)", async () => {
+    const { ctx } = makeCtx();
+    const broken = {
+      ...ctx,
+      reddit: {
+        vote: async () => {
+          throw new Error("secret internal detail /token=xyz");
+        },
+      },
+    } as unknown as ToolContext;
+    const server = new McpServer({ name: "t", version: "1" });
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_vote")!;
+    const [registered] = registerTools(server, [spec], broken, {
+      profile: "full",
+      gates: { write: false, interactions: true, messages: false, mod: false },
+      userAuthAvailable: true,
+    });
+    const result = (await registered!.handler(
+      { thing_id: "t3_abc123", direction: "up", confirm: true } as never,
+      {} as never,
+    )) as {
+      isError?: boolean;
+      _meta?: Record<string, Record<string, unknown>>;
+      content: Array<{ text: string }>;
+    };
+    expect(result.isError).toBe(true);
+    expect(result._meta?.["reddit.error"]?.code).toBe("INTERNAL");
+    expect(JSON.stringify(result._meta)).not.toMatch(/secret|token|xyz/i);
+    expect(result.content[0]!.text).toContain("Unexpected internal error");
+  });
+
+  it("enriches SCOPE_MISSING with the tool's gate and does not invalidate cache on failure", async () => {
+    const { ctx, cache } = makeCtx();
+    const server = new McpServer({ name: "t", version: "1" });
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_vote")!;
+    const [registered] = registerTools(server, [spec], ctx, {
+      profile: "full",
+      gates: { write: false, interactions: true, messages: false, mod: false },
+      userAuthAvailable: true,
+    });
+    const result = (await registered!.handler(
+      { thing_id: "t3_abc123", direction: "up", confirm: true } as never,
+      {} as never,
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    const text = result.content[0]!.text;
+    expect(text).toContain("SCOPE_MISSING");
+    expect(text).toContain("vote");
+    expect(text).toContain("Enable the interactions gate and re-login with the expanded scope set.");
+    expect(cache.invalidateUserScoped).not.toHaveBeenCalled();
   });
 });

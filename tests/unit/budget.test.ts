@@ -62,6 +62,22 @@ describe("output budgets (FR-09, §8.3)", () => {
     expect(result.truncatedBody).toBe(true);
   });
 
+  it("deep-loaded 'more' children are still capped by comment limit and byte budget (C2)", () => {
+    // Simulate the tree after /api/morechildren children were merged in.
+    const merged = [
+      comment("visible", [comment("loaded1"), comment("loaded2"), comment("loaded3")]),
+      ...Array.from({ length: 120 }, (_unused, i) => comment(`more${i}`)),
+    ];
+    const capped = budgetCommentTree(merged, config.budgets.commentDefaultLimit, config.budgets.bodyMaxChars);
+    expect(capped.included).toBe(config.budgets.commentDefaultLimit);
+    expect(capped.omitted).toBeGreaterThan(0);
+
+    const oversized = merged.map((node) => ({ ...node, body: node.body.repeat(200) }));
+    const byteCapped = applyByteBudget(oversized, 2_000, jsonSize);
+    expect(byteCapped.truncated).toBe(true);
+    expect(jsonSize(byteCapped.items)).toBeLessThan(jsonSize(oversized));
+  });
+
   it("defaults match the plan's §8.3 budgets", () => {
     expect(config.budgets.listingDefaultLimit).toBe(25);
     expect(config.budgets.listingMaxLimit).toBe(100);

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineTool } from "../define.js";
+import { annotationsFor, defineTool } from "../define.js";
 import { BodyTextSchema, MessageSubjectSchema, UsernameSchema } from "../../util/validation.js";
 
 /**
@@ -20,7 +20,7 @@ export const sendMessageTool = defineTool({
   requiresUserAuth: true,
   requiredScopes: ["privatemessages"],
   profile: "full",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  annotations: annotationsFor("create"),
   inputSchema: z.object({
     to: UsernameSchema.describe("Recipient username without u/ prefix"),
     subject: MessageSubjectSchema.describe("Message subject"),
