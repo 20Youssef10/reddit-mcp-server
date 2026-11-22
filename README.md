@@ -4,8 +4,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit �
 
 - **39 tools across four gated domains**: 14 read, 7 write, 5 interactions (vote/save/subscribe), 13 moderation
 - **Safe by default**: every mutating domain is behind a feature gate, OFF by default
-- **Local-first**: stdio transport for Claude Desktop / Claude Code / any MCP host; remote HTTP is a planned stage
-- **3 runtime dependencies**: the SDK, Zod, pino — nothing else
+- **Two transports**: local-first stdio for Claude Desktop / Claude Code / any MCP host, plus a stateless remote Streamable HTTP / OAuth 2.1 resource-server mode for team use
+- **5 runtime dependencies**: the MCP SDK, Zod, pino, `@modelcontextprotocol/node`, and `jose`
 
 > **Platform warning (read this first).** Reddit is retiring the public Data API: new access requests closed 2026-10-31, unregistered apps start losing access **2027-01-12**, and all remaining public Data API access ends **March 2027**. This server is built on that API. Confirm your Reddit app is registered under the Responsible Builder Policy process before relying on it. The architecture isolates Reddit behind a swappable port/adapter so the data source can be replaced when that happens (see `docs/architecture.md`).
 
@@ -18,7 +18,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit �
 ```bash
 npm install
 npm run build
-npm test          # 330 tests across 22 files; add -- --coverage for the coverage report
+npm test          # 598 tests across 46 files; add -- --coverage for the coverage report
 ```
 
 Configure credentials (from https://www.reddit.com/prefs/apps):
@@ -51,6 +51,60 @@ Run it from an MCP host, e.g. Claude Desktop `claude_desktop_config.json`:
 
 Without credentials the server still starts and lists its read tools; every call returns a clear configuration error (never a crash).
 
+## Remote / HTTP deployment (Stage 6)
+
+`MCP_TRANSPORT=http` serves the same tool registry over **stateless Streamable HTTP** (MCP 2026-07-28) with an OAuth 2.1 resource server. The stdio quick start above is unchanged; HTTP is an additional mode.
+
+**Prerequisites**
+
+- Node 22 LTS (same as stdio).
+- An **HTTPS reverse proxy** in front of the server. Node binds loopback by default (`127.0.0.1:3000`) and TLS is terminated at the proxy. A non-loopback bind is refused unless you explicitly set `MCP_HTTP_HOST`.
+- An **OIDC authorization server (AS) with a JWKS endpoint** that you control or trust (e.g. your IdP), which issues short-lived JWTs with an `iss`, an `aud`, `exp` and `sub`. **Reddit is not that AS** — its tokens are opaque and have no JWKS. Your Reddit app credentials are still needed for upstream API calls.
+
+**Configuration** (all `MCP_*` values are HTTP-only; the full annotated reference is [.env.example](.env.example)):
+
+```bash
+export MCP_TRANSPORT=http
+export MCP_PUBLIC_URL=https://mcp.example.com        # absolute https:// URL (the advertised resource)
+export MCP_OAUTH_ISSUER=https://idp.example.com       # your AS's issuer
+export MCP_OAUTH_AUDIENCE=https://mcp.example.com     # expected JWT aud (RFC 8707 resource)
+# export MCP_OAUTH_JWKS_URL=https://idp.example.com/.well-known/jwks.json  # optional; else discovered once from the issuer
+export MCP_TOKEN_KEY_FILE=/secure/path/token-key      # 256-bit key in a 0600 file, OR MCP_TOKEN_KEY=<base64>
+# export MCP_TOKEN_KEY_ID=my-key-1                    # optional public kid; defaults to a key fingerprint
+# export MCP_GLOBAL_QPM=80                            # hard client-ID ceiling (<=100)
+# export MCP_PER_USER_QPM=25                          # per-principal fairness (<=100)
+# export MCP_HTTP_HOST=127.0.0.1                      # loopback default
+# export MCP_HTTP_PORT=3000
+# export MCP_ALLOWED_HOSTS=mcp.example.com            # Host / X-Forwarded-Host allow-list
+# export MCP_ALLOWED_ORIGINS=https://mcp.example.com  # Origin allow-list
+# export MCP_TRUST_PROXY=true                         # only if the proxy sets X-Forwarded-Host and strips client values
+# export MCP_PRINCIPAL_SALT=<stable-random-string>     # stable audit digests across restarts
+# Never commit real key material, secrets or salt values.
+```
+
+`GET /healthz`, `GET /readyz`, `/.well-known/oauth-protected-resource` (RFC 9728) and `/.well-known/oauth-authorization-server` are unauthenticated; `/mcp` requires `Authorization: Bearer <JWT from your AS>`. `/readyz` reports config, key, token-store and JWKS health. See [docs/architecture.md](docs/architecture.md#stage-6--remote-http-transport-implemented) for the full design.
+
+**Two layers of authentication**
+
+1. **L1 — your AS's JWT** authenticates the caller to this MCP server. The SDK Bearer gate plus a `jose` verifier check signature (`RS256`/`ES256`), issuer, audience, expiry and subject against your pinned JWKS; no Reddit credential is ever a MCP bearer token.
+2. **L2 — the Reddit refresh token** is opaque and stays server-side. Each authenticated principal links their own Reddit account via `/oauth/start` → `/oauth/callback` (state bound to the principal; **no PKCE**, which Reddit does not document); the refresh token is encrypted at rest under that principal in the per-user store.
+
+**Migrating an existing single-user token / unlinking a principal**
+
+```bash
+# Move the legacy 0600 auth file into the encrypted per-principal store.
+# The principal id comes from your AS (issuer|subject) and is never auto-inferred.
+reddit-mcp-cli migrate-auth --principal <id>            # add --remove-source to rename the old file to .migrated
+# Unlink a principal's stored record (best-effort Reddit-side revocation) in http mode:
+reddit-mcp-cli logout --principal <id>                  # local token file removal still happens as usual
+```
+
+Both commands print only a short `sha256:` digest, never a raw principal id or token. Without `--principal`, `logout` behaves exactly as in stdio mode (local file removal only).
+
+See the [Stage 6 verification spike](docs/stage6-spike.md) for the SDK/Reddit API evidence and the [token revocation & credential rotation runbook](docs/runbooks/token-revocation.md) for rotation and compromise procedures.
+
+Stage 6 operations runbooks: [key rotation](docs/runbooks/stage6-key-rotation.md), [user unlink / principal disconnect](docs/runbooks/stage6-user-unlink.md), [Reddit outage & rate-limit incident](docs/runbooks/stage6-reddit-outage.md).
+
 ## Security model
 
 | Layer | Control |
@@ -70,6 +124,8 @@ Credentials can be rotated or fully revoked at any time — see the
 for both routine rotation and suspected-compromise procedures (logout, env
 override removal, Reddit-side revocation, client-secret rotation, `doctor`
 verification, and audit-log review). No command in that runbook prints a secret.
+
+Stage 6 runbooks: [key rotation](docs/runbooks/stage6-key-rotation.md), [user unlink / principal disconnect](docs/runbooks/stage6-user-unlink.md), [Reddit outage & rate-limit incident](docs/runbooks/stage6-reddit-outage.md).
 
 The tool→scope mapping in [docs/scope-matrix.md](docs/scope-matrix.md) is currently
 **source-derived** (from each tool's declared `requiredScopes`); a live scope
@@ -158,14 +214,18 @@ npm run inspect  # official MCP Inspector: tools/list over the modern protocol e
 npm run test:live  # opt-in live suite: REDDIT_LIVE_TESTS=1 with real credentials
 ```
 
-Test architecture (see `docs/architecture.md`): fixtures replay Reddit's wire format through an injected fetch implementation; protocol tests drive the real `serveStdio` path over in-memory transports in **both protocol eras**; the e2e suite spawns the built binary over real stdio. Coverage gates: ≥90% lines, ≥85% branches (measured: 94.82% statements, 96.47% lines, 85.92% branches — the branch figure clears its gate by only 0.92 pp).
+Test architecture (see `docs/architecture.md`): fixtures replay Reddit's wire format through an injected fetch implementation; protocol tests drive the real `serveStdio` path over in-memory transports in **both protocol eras** (plus HTTP/protocol/multi-principal tests for Stage 6); the e2e suite spawns the built binary over real stdio. Coverage gates: ≥90% lines, ≥85% branches. **Final measurement (598 tests across 46 files, default suite; live suite excluded): 93.43% statements, 88.09% branches, 92.84% functions, 94.88% lines.** Both gates pass (lines ≥90%, branches ≥85%); the thresholded coverage command was verified twice with exit 0.
 
 ## Documentation
 
 - [docs/research-and-plan.md](docs/research-and-plan.md) — the full research & planning report this implementation follows
-- [docs/architecture.md](docs/architecture.md) — architecture, design decisions, deviations, Stage 6 (HTTP) plan
+- [docs/architecture.md](docs/architecture.md) — architecture, design decisions, deviations, Stage 6 (HTTP) implementation
+- [docs/stage6-spike.md](docs/stage6-spike.md) — SDK/Reddit verification spike behind the Stage 6 design (corrected C1/C2/C3 verdicts)
 - [docs/scope-matrix.md](docs/scope-matrix.md) — tool→scope mapping (source-derived; live probe pending)
 - [docs/runbooks/token-revocation.md](docs/runbooks/token-revocation.md) — routine rotation & suspected-compromise procedures
+- [docs/runbooks/stage6-key-rotation.md](docs/runbooks/stage6-key-rotation.md) — token-store KEK, Reddit client-secret and authorization-server key rotation, with rollback
+- [docs/runbooks/stage6-user-unlink.md](docs/runbooks/stage6-user-unlink.md) — unlink a principal, verify local deletion, interpret `needsRelink` and audit attribution
+- [docs/runbooks/stage6-reddit-outage.md](docs/runbooks/stage6-reddit-outage.md) — readiness, circuit breaker, 429 handling and fail-open boundaries during an upstream incident
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## License

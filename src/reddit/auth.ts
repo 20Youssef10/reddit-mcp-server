@@ -42,6 +42,12 @@ export interface TokenManagerOptions {
   legacyPassword?: string;
   authFilePath: string;
   fetchImpl: FetchLike;
+  /**
+   * F-02: called when Reddit rotates a refresh token. The callback is awaited
+   * before the fresh access token is returned, so a rotated token cannot be
+   * dropped between the token response and the next refresh. Never log it.
+   */
+  onTokenRotated?: (newRefreshToken: string) => void | Promise<void>;
   /** Test seams. */
   now?: () => number;
   tokenUrl?: string;
@@ -88,6 +94,26 @@ export async function writeAuthFile(filePath: string, record: AuthFileRecord): P
 export async function deleteAuthFile(filePath: string): Promise<void> {
   const resolved = expandHome(filePath);
   await fs.rm(resolved, { force: true });
+}
+
+/**
+ * F-02: persist a rotated refresh token while preserving the other login
+ * metadata. Reuses writeAuthFile so the 0600 mode is always (re)applied.
+ * The token is only written to the protected file — never logged.
+ */
+export async function persistRotatedRefreshToken(
+  filePath: string,
+  newRefreshToken: string,
+  now: () => number = Date.now,
+): Promise<void> {
+  const existing = await readAuthFile(filePath);
+  await writeAuthFile(filePath, {
+    version: 1,
+    refreshToken: newRefreshToken,
+    username: existing?.username,
+    scope: existing?.scope,
+    createdAt: existing?.createdAt ?? new Date(now()).toISOString(),
+  });
 }
 
 export class TokenManager {
@@ -264,9 +290,28 @@ export class TokenManager {
       token: response.access_token,
       expiresAt: this.now() + response.expires_in * 1000,
     };
+
+    // F-02: Reddit may rotate the refresh token on any refresh grant. Keep the
+    // single-flight promise intact and await persistence before returning.
+    if (
+      mode === "user" &&
+      response.refresh_token &&
+      response.refresh_token !== this.currentUserRefreshToken()
+    ) {
+      // Use the rotated token for subsequent refreshes in this process too,
+      // regardless of whether the original came from the env or the 0600 file.
+      if (this.options.refreshToken) this.options.refreshToken = response.refresh_token;
+      else this.fileRefreshToken = response.refresh_token;
+      if (this.options.onTokenRotated) await this.options.onTokenRotated(response.refresh_token);
+    }
+
     if (mode === "app") this.appToken = cached;
     else this.userToken = cached;
     return cached;
+  }
+
+  private currentUserRefreshToken(): string | undefined {
+    return this.options.refreshToken ?? this.fileRefreshToken;
   }
 
   private async tokenRequest(body: URLSearchParams): Promise<RedditTokenResponse> {

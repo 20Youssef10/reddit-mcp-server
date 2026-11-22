@@ -1,9 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/server";
-import { ALL_TOOLS, isToolAvailable, orderTools, registerTools, selectTools } from "../../src/tools/registry.js";
+import {
+  ALL_TOOLS,
+  availabilityForPrincipal,
+  isToolAvailable,
+  orderTools,
+  registerTools,
+  scopesFingerprint,
+  selectTools,
+  selectToolsForPrincipal,
+} from "../../src/tools/registry.js";
 import { RedditError } from "../../src/reddit/errors.js";
 import type { ToolContext } from "../../src/tools/define.js";
+import { principalHash, principalId, type Principal } from "../../src/auth/principal.js";
+import { auditAttribution } from "../../src/services/audit.js";
+import { runWithContext } from "../../src/util/request-context.js";
 
 const noGates = { write: false, interactions: false, messages: false, mod: false };
 const allGates = { write: true, interactions: true, messages: true, mod: true };
@@ -223,6 +235,110 @@ describe("tool registry (§10.7, FR-16)", () => {
     expect(
       isToolAvailable(tool, { profile: "full", gates: allGates, userAuthAvailable: true, grantedScopes: ["read"] }),
     ).toBe(false);
+  });
+});
+
+describe("Stage 6 per-principal tool availability", () => {
+  const aliceId = principalId("https://issuer.example", "alice");
+  const bobId = principalId("https://issuer.example", "bob");
+  const baseScopes = ["identity", "read", "history", "mysubreddits", "privatemessages"];
+  const readOnly: Principal = { id: aliceId, issuer: "https://issuer.example", subject: "alice", redditScopes: baseScopes };
+  const full: Principal = {
+    id: bobId,
+    issuer: "https://issuer.example",
+    subject: "bob",
+    redditScopes: [...baseScopes, "submit", "edit", "report", "vote", "save", "subscribe"],
+  };
+  const base = { profile: "full" as const, gates: allGates, userAuthAvailable: false };
+
+  it("resolves auth + granted scopes from each principal, not one boot-time value", () => {
+    const a = availabilityForPrincipal(base, readOnly);
+    expect(a.userAuthAvailable).toBe(true);
+    expect(a.grantedScopes).toEqual(baseScopes);
+    expect(availabilityForPrincipal(base, undefined)).toBe(base);
+  });
+
+  it("two principals with different scopes see different tool sets", () => {
+    const aNames = selectToolsForPrincipal(base, readOnly).map((t) => t.name);
+    const bNames = selectToolsForPrincipal(base, full).map((t) => t.name);
+    expect(aNames).not.toContain("reddit_submit_post");
+    expect(aNames).not.toContain("reddit_vote");
+    expect(bNames).toContain("reddit_submit_post");
+    expect(bNames).toContain("reddit_vote");
+    expect(aNames.length).toBeLessThan(bNames.length);
+  });
+
+  it("scope fingerprints are stable, order-independent, and never raw scopes", () => {
+    expect(scopesFingerprint(["read", "identity"])).toBe(scopesFingerprint(["identity", "read"]));
+    expect(scopesFingerprint(["read"])).not.toBe(scopesFingerprint(["submit"]));
+    expect(scopesFingerprint(["identity", "read"])).not.toContain("identity");
+    expect(scopesFingerprint(undefined)).toBe("unknown");
+  });
+
+  it("a limited principal cannot invoke a hidden tool even by direct call", async () => {
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_submit_post")!;
+    const audit = { record: vi.fn().mockResolvedValue(true) };
+    const ctx = {
+      reddit: { submitPost: vi.fn().mockResolvedValue({ data: { thingId: "t3_x" }, text: "ok" }) },
+      audit,
+      cache: { invalidateUserScoped: vi.fn() },
+      safeguards: { check: vi.fn(), record: vi.fn() },
+      logger: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as ToolContext;
+    const server = new McpServer({ name: "t", version: "1" });
+    // Registered under the FULL surface (as an older tools/list might advertise).
+    const [tool] = registerTools(server, [spec], ctx, {
+      profile: "full",
+      gates: allGates,
+      userAuthAvailable: true,
+      grantedScopes: full.redditScopes,
+    });
+    const result = (await runWithContext(
+      { scope: { requiredScopes: [] }, principal: readOnly },
+      () => tool!.handler({ subreddit: "test", title: "hi", kind: "self", text: "body" } as never, {} as never),
+    )) as { isError?: boolean; _meta?: Record<string, { code?: string }> };
+    expect(result.isError).toBe(true);
+    expect(result._meta?.["reddit.error"]?.code).toBe("SCOPE_MISSING");
+    expect(ctx.reddit.submitPost).not.toHaveBeenCalled();
+  });
+
+  it("audit attribution hashes the principal and carries safe request metadata", async () => {
+    const attr = auditAttribution(full, { clientId: "client-42", requestId: "req-99" });
+    expect(attr.principal).toBe(principalHash(bobId));
+    expect(attr.issuer).toBe("https://issuer.example");
+    expect(attr.clientId).toBe("client-42");
+    expect(attr.requestId).toBe("req-99");
+    expect(JSON.stringify(attr)).not.toContain("bob");
+    expect(auditAttribution(undefined)).toEqual({});
+  });
+
+  it("a successful mutation writes hashed principal attribution to the audit entry", async () => {
+    const spec = ALL_TOOLS.find((t) => t.name === "reddit_submit_post")!;
+    const audit = { record: vi.fn().mockResolvedValue(true) };
+    const ctx = {
+      reddit: { submitPost: vi.fn().mockResolvedValue({ data: { thingId: "t3_x" }, text: "ok" }) },
+      audit,
+      cache: { invalidateUserScoped: vi.fn() },
+      safeguards: { check: vi.fn(), record: vi.fn() },
+      logger: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as ToolContext;
+    const server = new McpServer({ name: "t", version: "1" });
+    const [tool] = registerTools(server, [spec], ctx, {
+      profile: "full",
+      gates: allGates,
+      userAuthAvailable: true,
+      grantedScopes: full.redditScopes,
+    });
+    await runWithContext(
+      { scope: { requiredScopes: [] }, principal: full },
+      () => tool!.handler({ subreddit: "test", title: "hi", kind: "self", text: "body" } as never, {} as never),
+    );
+    const entry = audit.record.mock.calls[0]![0] as Record<string, unknown>;
+    expect(entry.principal).toBe(principalHash(bobId));
+    expect(entry.issuer).toBe("https://issuer.example");
+    expect(entry.user).toBeUndefined();
+    expect(JSON.stringify(entry)).not.toContain("bob");
+    expect(ctx.cache.invalidateUserScoped).toHaveBeenCalledWith(bobId);
   });
 });
 

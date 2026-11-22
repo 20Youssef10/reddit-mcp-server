@@ -16,6 +16,7 @@ import type { SafeguardService } from "../services/safeguards.js";
 import type { AuditLogger } from "../services/audit.js";
 import type { Logger } from "pino";
 import type { AppConfig } from "../config/index.js";
+import type { Principal } from "../auth/principal.js";
 
 export type ToolDomain = "read" | "write" | "interactions" | "moderation";
 export type GateName = "write" | "interactions" | "messages" | "mod";
@@ -33,6 +34,13 @@ export interface ToolContext {
   logger: Logger;
   /** Resolved username (when the user token is available). */
   username?: string;
+  /**
+   * Stage 6: the server-resolved authenticated principal for this tool
+   * context. Set only by the trusted transport (never from tool arguments);
+   * handlers must not derive identity from client input. Stdio leaves it
+   * unset, preserving single-account behaviour.
+   */
+  principal?: Principal;
 }
 
 export interface ToolOk<T> {

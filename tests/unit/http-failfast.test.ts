@@ -1,11 +1,12 @@
 /**
- * MCP_TRANSPORT=http fail-fast (Wave 3a / C7).
+ * MCP_TRANSPORT=http fail-fast (Wave 3a / C7, updated for Stage 6).
  *
- * The old Stage 6 stub (`src/http.ts`) was deleted as dead code. The real
- * guard lives in `src/index.ts`: config surfaces the flag, and the entrypoint
- * refuses to start with actionable guidance. We assert the actual spawned
- * process path (the same way the stdio e2e exercises dist/index.js), never a
- * deleted module.
+ * Streamable HTTP is now implemented: `src/index.ts` opts into full HTTP
+ * validation via `loadConfig(env, { requireHttpConfig: true })` and boots
+ * `startHttpServer`. An incomplete HTTP configuration still fails fast at
+ * startup with ONE aggregated, actionable ConfigError on stderr. We assert the
+ * actual spawned process path (the same way the stdio e2e exercises
+ * dist/index.js).
  */
 
 import { spawnSync } from "node:child_process";
@@ -31,7 +32,7 @@ describe("MCP_TRANSPORT=http fail-fast", () => {
   // Spawning dist/index.js can exceed Vitest's 5000ms default under CI load
   // (observed 8254ms). Keep the child timeout generous and give the test its
   // own budget so a slow boot cannot flake the suite (matches e2e-stdio's 30s).
-  it("dist/index.js exits 1 with migration guidance and never starts a server", () => {
+  it("dist/index.js exits 1 with one aggregated config error and never starts a server", () => {
     const result = spawnSync(process.execPath, [serverEntry], {
       env: { PATH: process.env.PATH ?? "", MCP_TRANSPORT: "http", NODE_ENV: "test" },
       encoding: "utf8",
@@ -40,9 +41,12 @@ describe("MCP_TRANSPORT=http fail-fast", () => {
 
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("MCP_TRANSPORT=http is not implemented in v1.0.0");
-    expect(result.stderr).toContain("Run with stdio (default)");
-    expect(result.stderr).toContain("docs/architecture.md");
+    expect(result.stderr).toContain("Invalid HTTP transport configuration (MCP_TRANSPORT=http)");
+    // All four missing requirements are reported in a single pass.
+    expect(result.stderr).toContain("MCP_PUBLIC_URL is required");
+    expect(result.stderr).toContain("MCP_OAUTH_ISSUER is required");
+    expect(result.stderr).toContain("MCP_OAUTH_AUDIENCE is required");
+    expect(result.stderr).toContain("A token key is required");
     // stdout is protocol-owned: no MCP frames may be emitted on a rejected boot.
     expect(result.stdout).toBe("");
   }, 20_000);

@@ -4,24 +4,38 @@
  * stdio entrypoint (plan §10.4). Serves both protocol eras via the official
  * serveStdio helper: a 2026-07-28 modern opening (server/discover) pins the
  * modern era; a 2025-era `initialize` handshake is served for older clients.
+ *
+ * Stage 6: `MCP_TRANSPORT=http` boots the stateless Streamable HTTP listener
+ * after full config validation. The stdio path below is byte-for-byte
+ * unchanged.
  */
 
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, describeConfig } from "./config/index.js";
-import { createLogger } from "./logger.js";
+import { createLogger, redactSecrets } from "./logger.js";
 import { buildDependencies, createMcpServerInstance } from "./server.js";
+import { startHttpServer } from "./http.js";
 
 async function main(): Promise<void> {
-  const config = loadConfig(process.env);
+  // HTTP opts into full validation; stdio keeps the lenient pre-Stage-6 parse.
+  const httpRequested = (process.env.MCP_TRANSPORT?.trim() || "stdio") === "http";
+  const config = loadConfig(process.env, httpRequested ? { requireHttpConfig: true } : undefined);
   const logger = createLogger(config.logLevel);
 
   if (config.transport === "http") {
-    // Stage 6 (remote Streamable HTTP) is intentionally not part of v1.0
-    // (plan §14 defers it); fail fast with migration guidance.
-    logger.error(
-      "MCP_TRANSPORT=http is not implemented in v1.0.0 (Stage 6 of the roadmap). Run with stdio (default) — see docs/architecture.md.",
-    );
-    process.exit(1);
+    logger.info({ boot: describeConfig(config) }, "starting reddit-mcp-server (http)");
+    const handle = await startHttpServer(config, logger, buildDependencies, {
+      // Binding a non-loopback interface is only permitted when the operator
+      // actually configured MCP_HTTP_HOST. TLS stays at the reverse proxy.
+      allowNonLoopbackBind: process.env.MCP_HTTP_HOST !== undefined,
+    });
+    const shutdown = (signal: string) => {
+      logger.info({ signal }, "shutting down");
+      void handle.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    return;
   }
 
   logger.info({ boot: describeConfig(config) }, "starting reddit-mcp-server (stdio)");
@@ -43,10 +57,19 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  // Startup failures go to stderr (stdout is protocol-owned).
+  // Startup failures go to stderr (stdout is protocol-owned). A ConfigError
+  // can echo an operator-supplied value (e.g. an invalid enum), so run the
+  // final message through the same redactor as every structured log line.
+  // Literal env secrets are passed too, so even non-pattern-shaped values are
+  // censored. Nothing here writes to stdout and the exit code stays 1.
+  const message = `reddit-mcp-server failed to start: ${error instanceof Error ? error.message : String(error)}`;
+  const literalSecrets = [
+    process.env.REDDIT_CLIENT_SECRET,
+    process.env.REDDIT_REFRESH_TOKEN,
+    process.env.REDDIT_PASSWORD,
+    process.env.MCP_TOKEN_KEY,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
   // eslint-disable-next-line no-console
-  console.error(
-    `reddit-mcp-server failed to start: ${error instanceof Error ? error.message : String(error)}`,
-  );
+  console.error(redactSecrets(message, literalSecrets));
   process.exit(1);
 });

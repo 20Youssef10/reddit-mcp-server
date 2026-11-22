@@ -11,12 +11,16 @@
  *          secret-free enumeration of every scope Reddit advertises. This is
  *          the live scope probe the tool→scope matrix (docs/scope-matrix.md)
  *          is pending; no credentials/tokens are ever printed.
- * logout — removes the stored token file.
+ * logout — removes the stored token file; with --principal in http mode it
+ *          also unlinks the encrypted per-user record (best-effort revocation).
+ * migrate-auth — explicitly migrates a v1 single-user auth file into the
+ *          encrypted per-user store for a caller-supplied, authenticated
+ *          principal. Never auto-binds to a principal.
  */
 
 import http from "node:http";
-import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeScopesForGates, describeConfig, loadConfig } from "./config/index.js";
@@ -25,13 +29,17 @@ import {
   REDDIT_AUTHORIZE_URL,
   TokenManager,
   deleteAuthFile,
+  expandHome,
+  readAuthFile,
   writeAuthFile,
 } from "./reddit/auth.js";
 import type { FetchLike } from "./reddit/fetch-like.js";
 import type { RedditScopesResponse, RedditUserData } from "./reddit/types.js";
 import { describeBudgets } from "./services/budget.js";
+import { Keyring, loadMasterKey } from "./store/keyring.js";
+import { FileTokenStore, migrateV1Record } from "./store/token-store.js";
 
-type Command = "login" | "doctor" | "scopes" | "logout";
+type Command = "login" | "doctor" | "scopes" | "logout" | "migrate-auth";
 
 function usage(): never {
   process.stdout.write(
@@ -42,25 +50,69 @@ function usage(): never {
       "  reddit-mcp-cli login    Authorise the server and store a refresh token (0600 file)",
       "  reddit-mcp-cli doctor   Check configuration, credentials, connectivity, and scopes",
       "  reddit-mcp-cli scopes   Enumerate Reddit OAuth scopes via GET /api/v1/scopes (needs login)",
-      "  reddit-mcp-cli logout   Delete the stored refresh token file",
+      "  reddit-mcp-cli logout [--principal <id>]   Delete the stored token file; unlink a remote record in http mode",
+      "  reddit-mcp-cli migrate-auth --principal <id> [--remove-source]   Migrate a v1 auth file into the encrypted per-user store",
       "",
     ].join("\n"),
   );
   process.exit(1);
 }
 
+/** Minimal flag parser: `--principal <id>` (value) and boolean switches. */
+interface CliFlags {
+  values: Map<string, string>;
+  switches: Set<string>;
+}
+
+function parseFlags(args: string[]): CliFlags {
+  const values = new Map<string, string>();
+  const switches = new Set<string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (!arg?.startsWith("--")) continue;
+    const name = arg.slice(2);
+    const next = args[index + 1];
+    if ((name === "principal" || name === "principal-id") && next && !next.startsWith("--")) {
+      values.set("principal", next);
+      index += 1;
+    } else {
+      switches.add(name);
+    }
+  }
+  return { values, switches };
+}
+
+/** Short, secret-free digest for CLI output (never print a raw principal id). */
+function principalDigest(principalId: string): string {
+  return createHash("sha256").update(principalId, "utf8").digest("hex").slice(0, 16);
+}
+
 /** Exported so the command dispatch can be unit-tested with mocked IO. */
 export async function main(): Promise<void> {
   const command = process.argv[2] as Command | undefined;
-  if (command !== "login" && command !== "doctor" && command !== "scopes" && command !== "logout") {
+  if (
+    command !== "login" &&
+    command !== "doctor" &&
+    command !== "scopes" &&
+    command !== "logout" &&
+    command !== "migrate-auth"
+  ) {
     usage();
   }
 
+  const flags = parseFlags(process.argv.slice(3));
   const config = loadConfig(process.env);
 
   if (command === "logout") {
+    // Remote unlink is explicitly opt-in and must never block local deletion.
+    await runLogout(config, flags);
     await deleteAuthFile(config.authFilePath);
     process.stdout.write(`Removed token file (${config.authFilePath}).\n`);
+    return;
+  }
+
+  if (command === "migrate-auth") {
+    await runMigrateAuth(config, flags);
     return;
   }
 
@@ -94,6 +146,102 @@ export async function main(): Promise<void> {
   }
 
   await doctor(config, tokenManager);
+}
+
+/**
+ * Optional remote half of `logout`. Every failure is contained here so the
+ * local token file is always removed by `main()` afterwards.
+ */
+async function runLogout(
+  config: ReturnType<typeof loadConfig>,
+  flags: CliFlags,
+): Promise<void> {
+  const principalId = flags.values.get("principal");
+  if (!principalId && !flags.switches.has("remote")) return;
+  if (!principalId) {
+    process.stdout.write(
+      "logout --remote requires --principal <id>; the local token file will still be removed.\n",
+    );
+    return;
+  }
+  if (config.transport !== "http") {
+    process.stdout.write(
+      "HINT: remote unlink requires MCP_TRANSPORT=http; the local token file will still be removed.\n",
+    );
+    return;
+  }
+  try {
+    const key = await loadMasterKey(config);
+    const store = new FileTokenStore({
+      dir: config.tokenStoreDir,
+      keyring: new Keyring(key),
+      clientId: config.clientId,
+      clientSecret: config.clientSecret,
+      userAgent: config.userAgent,
+    });
+    const result = await store.unlink(principalId);
+    const digest = principalDigest(principalId);
+    process.stdout.write(
+      result.removed
+        ? `Unlinked remote token record (principal digest sha256:${digest}).\n`
+        : `No remote token record for principal digest sha256:${digest}.\n`,
+    );
+    if (!result.revoked) {
+      process.stdout.write(
+        "HINT: Reddit revocation was unavailable or not configured; the local record was removed. " +
+          "Revoke the token from Reddit if it must be invalidated immediately.\n",
+      );
+    }
+  } catch {
+    // Never echo the error: it may include paths or upstream response details.
+    process.stdout.write("Remote unlink failed; the local token file will still be removed.\n");
+  }
+}
+
+/** Explicit v1 -> v2 migration; the principal MUST be supplied by the caller. */
+async function runMigrateAuth(
+  config: ReturnType<typeof loadConfig>,
+  flags: CliFlags,
+): Promise<void> {
+  const principalId = flags.values.get("principal");
+  if (!principalId) {
+    process.stdout.write(
+      "migrate-auth requires --principal <id>; a v1 token is never auto-bound to a principal.\n",
+    );
+    process.exit(1);
+  }
+
+  const key = await loadMasterKey(config);
+  const v1 = await readAuthFile(config.authFilePath);
+  if (!v1) {
+    process.stdout.write(
+      `No v1 auth file found at ${config.authFilePath}. Run \`npm run login\` first.\n`,
+    );
+    process.exit(1);
+  }
+  const store = new FileTokenStore({
+    dir: config.tokenStoreDir,
+    keyring: new Keyring(key),
+    clientId: config.clientId,
+    clientSecret: config.clientSecret,
+    userAgent: config.userAgent,
+  });
+  const result = await migrateV1Record(v1, principalId, {
+    store,
+    sourcePath: config.authFilePath,
+    removeSource: flags.switches.has("remove-source"),
+  });
+
+  process.stdout.write(
+    [
+      "v1 token migrated into the encrypted per-principal store.",
+      `principal digest: sha256:${principalDigest(principalId)}`,
+      result.sourceRenamedTo
+        ? `source renamed to ${result.sourceRenamedTo}`
+        : `source left intact at ${config.authFilePath}`,
+      "",
+    ].join("\n"),
+  );
 }
 
 /**
@@ -308,6 +456,33 @@ async function doctor(
   report.line("reddit-mcp-server doctor");
   report.line(`  ${describeConfig(config)}`);
   report.line(`  auth file: ${config.authFilePath}`);
+  report.line("");
+
+  // Stage 6: report the token store location and required permissions. No key
+  // material, principal ids or token values are ever surfaced here.
+  report.line("Token store:");
+  const tokenDir = expandHome(config.tokenStoreDir);
+  try {
+    const usersDir = path.join(tokenDir, "users");
+    const rootMode = statSync(tokenDir).mode & 0o777;
+    const usersMode = statSync(usersDir).mode & 0o777;
+    const looseFiles = readdirSync(usersDir).filter(
+      (name) =>
+        name.endsWith(".json") && (statSync(path.join(usersDir, name)).mode & 0o777) !== 0o600,
+    );
+    if (rootMode !== 0o700 || usersMode !== 0o700) {
+      report.fail(
+        `token store directories must be 0700 (${tokenDir}); found ${rootMode.toString(8)}/${usersMode.toString(8)}`,
+      );
+    } else if (looseFiles.length > 0) {
+      // Only the count is printed; record names are principal digests.
+      report.fail(`token store record files must be 0600 (${looseFiles.length} loose file(s))`);
+    } else {
+      report.ok(`directories are 0700 (${tokenDir}); record files are 0600`);
+    }
+  } catch {
+    report.line(`  ${tokenDir} (not created yet; directories 0700, record files 0600)`);
+  }
   report.line("");
 
   report.line("Configuration:");

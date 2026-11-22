@@ -7,16 +7,50 @@
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { expandHome } from "../reddit/auth.js";
+import { principalHash, type Principal } from "../auth/principal.js";
 
 export interface AuditEntry {
   timestamp: string;
   tool: string;
+  /** Reddit username (retained for compatibility). Never a credential. */
   user: string | undefined;
   arguments: Record<string, unknown>;
   outcome: "success" | "error";
   /** Short result summary (e.g. created thing id) — never secrets. */
   detail?: string;
   errorCode?: string;
+  /** Hashed principal id (principalHash) — NEVER the raw id or subject/PII. */
+  principal?: string;
+  /** Token issuer (safe, non-PII) when the call was authenticated. */
+  issuer?: string;
+  /** OAuth client id from the verified request context, when available. */
+  clientId?: string;
+  /** Correlates the audit row with one inbound request, when available. */
+  requestId?: string;
+}
+
+export interface RequestIdentity {
+  clientId?: string;
+  requestId?: string;
+}
+
+/**
+ * Secret-free attribution for a mutating tool call. The raw principal id is
+ * hashed; no subject, email or Reddit identity beyond the existing `user`
+ * (Reddit username) field is ever emitted. Only defined fields are returned.
+ */
+export function auditAttribution(
+  principal?: Principal,
+  request?: RequestIdentity,
+): Pick<AuditEntry, "principal" | "issuer" | "clientId" | "requestId"> {
+  const out: Pick<AuditEntry, "principal" | "issuer" | "clientId" | "requestId"> = {};
+  if (principal !== undefined) {
+    out.principal = principalHash(principal.id);
+    if (principal.issuer) out.issuer = principal.issuer;
+  }
+  if (request?.clientId !== undefined) out.clientId = request.clientId;
+  if (request?.requestId !== undefined) out.requestId = request.requestId;
+  return out;
 }
 
 export class AuditLogger {

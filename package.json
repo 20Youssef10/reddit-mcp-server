@@ -1,6 +1,6 @@
 {
   "name": "reddit-mcp-server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Model Context Protocol server for Reddit — read, write, interaction and moderation tools, built on the official TypeScript SDK (MCP 2026-07-28 era).",
   "type": "module",
   "license": "MIT",
@@ -64,7 +64,9 @@
     "prepublishOnly": "npm run check && npm run lint && npm run build:clean && npm test"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "2.4.0",
+    "jose": "^6.2.18",
     "pino": "^10.4.0",
     "zod": "^4.6.7"
   },

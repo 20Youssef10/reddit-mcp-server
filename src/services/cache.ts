@@ -16,6 +16,36 @@ interface Entry {
   lastUsed: number;
 }
 
+/** App/public cache keys always start with this prefix. */
+export const APP_KEY_PREFIX = "app:";
+/** User-scoped key marker. Legacy stdio keys start with this; principal keys contain it. */
+export const USER_KEY_MARKER = ":user:";
+
+/**
+ * Namespace-aware cache key for a user-scoped Reddit response.
+ *
+ * - With a principal: `<principalId>:user:<auth>:<url>` — two principals can
+ *   never collide even with identical URLs and arguments.
+ * - Without a principal (stdio): `user:<auth>:<url>` — the legacy `user:`
+ *   prefix is preserved so stdio caching/invalidation is unchanged.
+ */
+export function userCacheKey(principalId: string | undefined, auth: string, url: string): string {
+  return principalId === undefined
+    ? `user:${auth}:${url}`
+    : `${principalId}:user:${auth}:${url}`;
+}
+
+/** App/public cache key: `app:<auth>:<url>`. */
+export function appCacheKey(auth: string, url: string): string {
+  return `${APP_KEY_PREFIX}${auth}:${url}`;
+}
+
+/** True for any user-scoped key (legacy stdio or a principal namespace). */
+export function isUserScopedKey(key: string): boolean {
+  if (key.startsWith(APP_KEY_PREFIX)) return false;
+  return key.startsWith("user:") || key.includes(USER_KEY_MARKER);
+}
+
 export class ResponseCache {
   private readonly settings: CacheSettings;
   private readonly now: () => number;
@@ -51,10 +81,24 @@ export class ResponseCache {
     this.store.clear();
   }
 
-  /** All mutation paths call this so a fresh read follows a write. */
-  invalidateUserScoped(): void {
+  /**
+   * All mutation paths call this so a fresh read follows a write.
+   *
+   * - With a `principalId`: delete ONLY that principal's namespace.
+   * - With no argument (stdio / global invalidation): delete every
+   *   user-scoped entry (legacy `user:` keys and all principal namespaces),
+   *   leaving `app:` entries intact.
+   */
+  invalidateUserScoped(principalId?: string): void {
+    if (principalId !== undefined) {
+      const prefix = `${principalId}${USER_KEY_MARKER}`;
+      for (const key of this.store.keys()) {
+        if (key.startsWith(prefix)) this.store.delete(key);
+      }
+      return;
+    }
     for (const key of this.store.keys()) {
-      if (key.startsWith("user:")) this.store.delete(key);
+      if (isUserScopedKey(key)) this.store.delete(key);
     }
   }
 

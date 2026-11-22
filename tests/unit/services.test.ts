@@ -8,8 +8,10 @@ import {
 import { ResponseCache } from "../../src/services/cache.js";
 import { AuditLogger, type AuditEntry } from "../../src/services/audit.js";
 import { loadConfig } from "../../src/config/index.js";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, utimesSync } from "node:fs";
 import { promises as fsp } from "node:fs";
+import { principalId } from "../../src/auth/principal.js";
+import { runWithContext } from "../../src/util/request-context.js";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -190,6 +192,110 @@ describe("write safeguards (FR-14)", () => {
         expect(contents.toLowerCase()).not.toContain("token");
         expect(contents.toLowerCase()).not.toContain("secret");
         expect(contents.toLowerCase()).not.toContain("password");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+describe("Stage 6 per-principal safeguards", () => {
+  const A = principalId("https://issuer.example", "alice");
+  const B = principalId("https://issuer.example", "bob");
+
+  function memoryStore(): SafeguardStorage {
+    let contents: string | undefined;
+    return { read: () => contents, write: (v) => { contents = v; } };
+  }
+
+  it("isolates hourly caps and lastMutationAt between principals", () => {
+    let now = 1_000_000;
+    const settings = loadConfig({}).safeguards;
+    const service = new SafeguardService(settings, () => now, memoryStore());
+    for (let i = 0; i < 5; i += 1) {
+      service.check("post", A);
+      service.record("post", A);
+      now += 20_000;
+    }
+    expect(() => service.check("post", A)).toThrow(/hourly cap reached for posts \(5\/h\)/);
+    // B has its own empty history/spacing; A's exhaustion does not affect it.
+    expect(() => service.check("post", B)).not.toThrow();
+  });
+
+  it("falls back to the request-context principal when no id is passed", () => {
+    const settings = { ...loadConfig({}).safeguards, postsPerHour: 1, minIntervalMs: 0 };
+    const service = new SafeguardService(settings, () => 1_000_000, memoryStore());
+    runWithContext({ scope: { requiredScopes: [] }, principal: { id: A, issuer: "iss", subject: "alice" } }, () => {
+      service.check("post");
+      service.record("post");
+      expect(() => service.check("post")).toThrow(/hourly cap/);
+    });
+    expect(() => service.check("post", B)).not.toThrow();
+  });
+
+  it("keeps the anonymous/default snapshot shape byte-compatible", () => {
+    const store = memoryStore();
+    const service = new SafeguardService(loadConfig({}).safeguards, () => 1_000_000, store);
+    service.record("post");
+    const snapshot = JSON.parse(store.read()!) as { version: number; history: { post: number[] }; lastMutationAt: number };
+    expect(snapshot.version).toBe(2);
+    expect(snapshot.history.post).toEqual([1_000_000]);
+    expect(snapshot.lastMutationAt).toBe(1_000_000);
+    expect(JSON.stringify(snapshot).toLowerCase()).not.toMatch(/token|secret|password/i);
+  });
+
+  describe("advisory cross-process lock", () => {
+    it("runs under the lock and removes the lock file afterwards", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "safeguard-lock-"));
+      try {
+        const file = path.join(dir, "safeguards.json");
+        const storage = createFileSafeguardStorage(file);
+        let ran = false;
+        expect(storage.withLock!(() => { ran = true; })).toBe(true);
+        expect(ran).toBe(true);
+        expect(existsSync(`${file}.lock`)).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("two processes sharing the snapshot file union their mutations (no lost update)", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "safeguard-race-"));
+      try {
+        const file = path.join(dir, "safeguards.json");
+        const settings = loadConfig({}).safeguards;
+        const p1 = new SafeguardService(settings, () => 1_000_000, createFileSafeguardStorage(file));
+        const p2 = new SafeguardService(settings, () => 1_000_005, createFileSafeguardStorage(file));
+        p1.record("post");
+        p2.record("post"); // re-reads under the lock and merges p1's timestamp
+        const snapshot = JSON.parse(readFileSync(file, "utf8")) as { history: { post: number[] } };
+        expect(snapshot.history.post).toEqual([1_000_000, 1_000_005]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("clears a stale lock and fails open (loud log) on an unbreakable lock", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "safeguard-stale-"));
+      try {
+        const file = path.join(dir, "safeguards.json");
+        const lock = `${file}.lock`;
+        writeFileSync(lock, "stale holder");
+        const old = new Date(Date.now() - 60_000);
+        utimesSync(lock, old, old);
+        const storage = createFileSafeguardStorage(file);
+        let ran = false;
+        expect(storage.withLock!(() => { ran = true; })).toBe(true);
+        expect(ran).toBe(true);
+
+        // A freshly refreshed lock cannot be stolen: bounded retry, then fail open.
+        writeFileSync(lock, "live holder");
+        const onLockFailure = vi.fn();
+        const blocked = createFileSafeguardStorage(file, onLockFailure);
+        let skipped = false;
+        expect(blocked.withLock!(() => { skipped = true; })).toBe(false);
+        expect(skipped).toBe(false);
+        expect(onLockFailure).toHaveBeenCalledTimes(1);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

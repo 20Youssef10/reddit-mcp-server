@@ -1,11 +1,20 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { TokenManager, readAuthFile, writeAuthFile, deleteAuthFile } from "../../src/reddit/auth.js";
+import {
+  TokenManager,
+  readAuthFile,
+  writeAuthFile,
+  deleteAuthFile,
+  persistRotatedRefreshToken,
+} from "../../src/reddit/auth.js";
 import type { RedditError } from "../../src/reddit/errors.js";
 import { createMockHttp, TOKEN_URL_SUBSTRING } from "../fixtures/mock-http.js";
 import { tokenResponseFixture } from "../fixtures/reddit.js";
+import { loadConfig } from "../../src/config/index.js";
+import { buildDependencies } from "../../src/server.js";
+import type { Logger } from "../../src/logger.js";
 
 function makeManager(overrides: Partial<ConstructorParameters<typeof TokenManager>[0]> = {}) {
   const mock = createMockHttp([
@@ -342,5 +351,244 @@ describe("TokenManager", () => {
         manager.exchangeAuthorizationCode("code", "http://localhost:8888/callback"),
       ).rejects.toMatchObject({ code: "AUTH_FAILED" });
     });
+  });
+});
+
+/** F-02: rotated refresh tokens must never be dropped on the floor. */
+describe("F-02: refresh-token rotation", () => {
+  let dir: string;
+  let authFile: string;
+
+  beforeEach(() => {
+    dir = path.join(os.tmpdir(), `rotation-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(dir, { recursive: true });
+    authFile = path.join(dir, "auth.json");
+  });
+  afterEach(async () => {
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  async function seedAuthFile(refreshToken = "old-refresh"): Promise<void> {
+    await writeAuthFile(authFile, {
+      version: 1,
+      refreshToken,
+      username: "alice",
+      scope: "identity read",
+      createdAt: "t0",
+    });
+  }
+
+  it("invokes the callback with the rotated token, persists 0600, and refreshes with it", async () => {
+    await seedAuthFile();
+    let now = 0;
+    let minted = 0;
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => {
+          minted += 1;
+          return {
+            status: 200,
+            body: tokenResponseFixture({
+              access_token: `at-${minted}`,
+              // Reddit rotates on the first grant only; the second is unchanged.
+              refresh_token: minted === 1 ? "rotated-refresh" : undefined,
+            }),
+          };
+        },
+      },
+    ]);
+    const rotations: string[] = [];
+    const manager = new TokenManager({
+      clientId: "id",
+      clientSecret: "secret",
+      userAgent: "a",
+      authFilePath: authFile,
+      fetchImpl: mock.fetchImpl,
+      now: () => now,
+      onTokenRotated: async (token) => {
+        rotations.push(token);
+        // Mirrors the stdio wiring: persist through the 0600 auth-file path.
+        await persistRotatedRefreshToken(authFile, token);
+      },
+    });
+    await manager.hasUserAuth();
+    expect(await manager.getUserToken()).toBe("at-1");
+    expect(rotations).toEqual(["rotated-refresh"]);
+
+    // Callback persisted via the same 0600 write path, preserving metadata.
+    const record = await readAuthFile(authFile);
+    expect(record?.refreshToken).toBe("rotated-refresh");
+    expect(record?.username).toBe("alice");
+    expect(record?.scope).toBe("identity read");
+    expect((await fsp.stat(authFile)).mode & 0o777).toBe(0o600);
+
+    // Force the proactive refresh window and assert the next request uses it.
+    now = 56 * 60 * 1000;
+    expect(await manager.getUserToken()).toBe("at-2");
+    expect(
+      mock.calls.filter((call) => call.url.includes("access_token"))[1]?.body,
+    ).toContain("refresh_token=rotated-refresh");
+    expect(rotations).toEqual(["rotated-refresh"]); // no rotation on the second grant
+  });
+
+  it("uses the rotated token on the next refresh even when seeded from env", async () => {
+    let minted = 0;
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => {
+          minted += 1;
+          return {
+            status: 200,
+            body: tokenResponseFixture({
+              access_token: `at-${minted}`,
+              refresh_token: minted === 1 ? "rotated-env-refresh" : undefined,
+            }),
+          };
+        },
+      },
+    ]);
+    const manager = new TokenManager({
+      clientId: "id",
+      clientSecret: "secret",
+      userAgent: "a",
+      refreshToken: "env-refresh",
+      authFilePath: authFile,
+      fetchImpl: mock.fetchImpl,
+    });
+    await manager.getUserToken();
+    await manager.refreshUserToken();
+    const bodies = mock.calls
+      .filter((call) => call.url.includes("access_token"))
+      .map((call) => call.body);
+    expect(bodies[1]).toContain("refresh_token=rotated-env-refresh");
+  });
+
+  it("does not invoke the callback when the token is unchanged", async () => {
+    await seedAuthFile();
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => ({ status: 200, body: tokenResponseFixture() }),
+      },
+    ]);
+    const onTokenRotated = vi.fn();
+    const manager = new TokenManager({
+      clientId: "id",
+      clientSecret: "secret",
+      userAgent: "a",
+      authFilePath: authFile,
+      fetchImpl: mock.fetchImpl,
+      onTokenRotated,
+    });
+    await manager.hasUserAuth();
+    await manager.getUserToken();
+    expect(onTokenRotated).not.toHaveBeenCalled();
+    expect((await readAuthFile(authFile))?.refreshToken).toBe("old-refresh");
+  });
+
+  it("awaits the callback before returning the cached token", async () => {
+    await seedAuthFile();
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => ({
+          status: 200,
+          body: tokenResponseFixture({ refresh_token: "rotated-refresh" }),
+        }),
+      },
+    ]);
+    const order: string[] = [];
+    const manager = new TokenManager({
+      clientId: "id",
+      clientSecret: "secret",
+      userAgent: "a",
+      authFilePath: authFile,
+      fetchImpl: mock.fetchImpl,
+      onTokenRotated: async () => {
+        order.push("callback-start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        order.push("callback-end");
+      },
+    });
+    await manager.hasUserAuth();
+    await manager.getUserToken();
+    order.push("returned");
+    expect(order).toEqual(["callback-start", "callback-end", "returned"]);
+  });
+
+  it("invokes the callback once for concurrent refreshes (single-flight)", async () => {
+    await seedAuthFile();
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => ({
+          status: 200,
+          body: tokenResponseFixture({ refresh_token: "rotated-refresh" }),
+        }),
+      },
+    ]);
+    const onTokenRotated = vi.fn();
+    const manager = new TokenManager({
+      clientId: "id",
+      clientSecret: "secret",
+      userAgent: "a",
+      authFilePath: authFile,
+      fetchImpl: mock.fetchImpl,
+      onTokenRotated,
+    });
+    await manager.hasUserAuth();
+    await Promise.all([manager.getUserToken(), manager.getUserToken(), manager.getUserToken()]);
+    expect(onTokenRotated).toHaveBeenCalledTimes(1);
+    expect(mock.calls.filter((call) => call.url.includes("access_token"))).toHaveLength(1);
+  });
+
+  it("buildDependencies wires persistence back to the 0600 auth file", async () => {
+    await seedAuthFile();
+    const mock = createMockHttp([
+      {
+        method: "POST",
+        match: TOKEN_URL_SUBSTRING,
+        respond: () => ({
+          status: 200,
+          body: tokenResponseFixture({ refresh_token: "rotated-by-server" }),
+        }),
+      },
+    ]);
+    const config = loadConfig(
+      {
+        REDDIT_CLIENT_ID: "id",
+        REDDIT_CLIENT_SECRET: "secret",
+        REDDIT_SAFEGUARD_FILE: path.join(dir, "safeguards.json"),
+      },
+      { authFilePath: authFile, auditLogPath: path.join(dir, "audit.jsonl") },
+    );
+    const logger = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    } as unknown as Logger;
+    const deps = await buildDependencies({ config, logger, fetchImpl: mock.fetchImpl });
+    await deps.tokenManager.getUserToken();
+    const record = await readAuthFile(authFile);
+    expect(record?.refreshToken).toBe("rotated-by-server");
+    expect((await fsp.stat(authFile)).mode & 0o777).toBe(0o600);
+  });
+
+  it("persistRotatedRefreshToken keeps metadata and never changes the mode", async () => {
+    await seedAuthFile();
+    await persistRotatedRefreshToken(authFile, "another-rotation");
+    const record = await readAuthFile(authFile);
+    expect(record?.refreshToken).toBe("another-rotation");
+    expect(record?.username).toBe("alice");
+    expect(record?.createdAt).toBe("t0");
+    expect((await fsp.stat(authFile)).mode & 0o777).toBe(0o600);
   });
 });

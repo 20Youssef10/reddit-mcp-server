@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { RateLimiter, backoffDelayMs } from "../../src/reddit/rate-limit.js";
+import { RateLimiter, TwoTierRateLimiter, backoffDelayMs } from "../../src/reddit/rate-limit.js";
 import { RedditError } from "../../src/reddit/errors.js";
 
 describe("rate limiter (FR-13, §10.5)", () => {
@@ -88,5 +88,83 @@ describe("rate limiter (FR-13, §10.5)", () => {
     expect(backoffDelayMs(3)).toBeLessThanOrEqual(8_000);
     expect(backoffDelayMs(0, 30_000)).toBe(30_000);
     expect(backoffDelayMs(2, 90_000)).toBe(60_000);
+  });
+});
+
+describe("Stage 6 two-tier limiter", () => {
+  it("rejects an out-of-range per-user QPM", () => {
+    expect(() => new TwoTierRateLimiter({ globalQpm: 80, perUserQpm: 0 })).toThrow();
+    expect(() => new TwoTierRateLimiter({ globalQpm: 80, perUserQpm: 101 })).toThrow();
+    expect(() => new TwoTierRateLimiter({ globalQpm: 101, perUserQpm: 25 })).toThrow();
+  });
+
+  it("every call (app-only included) passes the global bucket first", async () => {
+    const limiter = new TwoTierRateLimiter({
+      globalQpm: 2,
+      perUserQpm: 25,
+      sleep: async () => {},
+      maxWaitMs: 1,
+    });
+    await limiter.acquire(); // app-only: no principal
+    await limiter.acquire();
+    await expect(limiter.acquire()).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    expect(limiter.perUserBucketCount).toBe(0); // app-only created no per-user bucket
+  });
+
+  it("feedback and 429 update BOTH the global and the named user's bucket", () => {
+    const limiter = new TwoTierRateLimiter({ globalQpm: 60, perUserQpm: 30, now: () => 0, sleep: async () => {} });
+    limiter.recordRateLimitFeedback({ remaining: 3 }, "u1");
+    expect(limiter.tokens("u1").global).toBe(3);
+    expect(limiter.tokens("u1").user).toBe(3);
+    limiter.report429(60, "u1");
+    expect(limiter.tokens("u1").global).toBeLessThan(0);
+    expect(limiter.tokens("u1").user).toBeLessThan(0);
+    // Another principal's bucket is untouched by u1's per-user drain.
+    expect(limiter.tokens("u2").user).toBe(30);
+  });
+
+  it("circuit breaker is global: a failure opens the shared gate for all principals", async () => {
+    const limiter = new TwoTierRateLimiter({ globalQpm: 60, perUserQpm: 30, sleep: async () => {} });
+    for (let i = 0; i < 5; i += 1) limiter.recordFailure();
+    await expect(limiter.acquire("u1")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    await expect(limiter.acquire("u2")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  });
+
+  it("N concurrent principals cannot exceed the aggregate global ceiling (<=1 token skew)", async () => {
+    const GLOBAL = 10;
+    const USERS = 5;
+    const PER_USER = 10;
+    // Frozen clock: no refill during the burst, so the global bucket cannot
+    // admit more than its initial capacity no matter how many users call in.
+    const limiter = new TwoTierRateLimiter({
+      globalQpm: GLOBAL,
+      perUserQpm: PER_USER,
+      now: () => 0,
+      sleep: async () => {},
+      maxWaitMs: 1,
+    });
+    const calls: Array<Promise<void>> = [];
+    for (let u = 0; u < USERS; u += 1) {
+      for (let n = 0; n < PER_USER; n += 1) calls.push(limiter.acquire(`principal-${u}`));
+    }
+    const settled = await Promise.allSettled(calls);
+    const admitted = settled.filter((r) => r.status === "fulfilled").length;
+    expect(admitted).toBeLessThanOrEqual(GLOBAL + 1);
+    expect(admitted).toBeGreaterThanOrEqual(GLOBAL - 1);
+  });
+
+  it("per-user fairness: a principal's own bucket can still throttle it", async () => {
+    const limiter = new TwoTierRateLimiter({
+      globalQpm: 100,
+      perUserQpm: 2,
+      now: () => 0,
+      sleep: async () => {},
+      maxWaitMs: 1,
+    });
+    await limiter.acquire("noisy");
+    await limiter.acquire("noisy");
+    await expect(limiter.acquire("noisy")).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    // Global has room and a different principal is unaffected.
+    await expect(limiter.acquire("quiet")).resolves.toBeUndefined();
   });
 });

@@ -2,7 +2,7 @@
 
 | Document Control | |
 |---|---|
-| **Status** | IMPLEMENTED — v1.0.0 is built and released. This report is the **design basis** for that implementation, not a pending proposal. |
+| **Status** | IMPLEMENTED — v1.0.0 (plan stages 0–5) is built and released, and **Stage 6 (remote Streamable HTTP + OAuth 2.1 resource server + multi-user) is also implemented** (see [docs/architecture.md §Stage 6](architecture.md#stage-6--remote-http-transport-implemented) and [docs/stage6-spike.md](stage6-spike.md)). This report remains the **design basis**, not a pending proposal; implementation-status notes are added beside the historical plan text. |
 | **Date** | 2026-11-22 |
 | **Version** | 1.0 |
 | **Prepared by** | Principal Engineering review (autonomous architect engagement) |
@@ -36,7 +36,7 @@
 - [Appendix A — Complete Tool Catalogue (39 tools)](#appendix-a--complete-tool-catalogue-39-tools)
 - [Appendix B — OAuth Scope Matrix](#appendix-b--oauth-scope-matrix)
 - [Appendix C — Configuration Reference](#appendix-c--configuration-reference)
-- [Appendix D — Pre-Implementation Action Checklist](#appendix-d--pre-implementation-action-checklist)
+- [Appendix D — Pre-Implementation Action Checklist](#appendix-d--pre-implementation-action-checklist-stakeholder-day-one)
 - [Appendix E — Sources](#appendix-e--sources)
 
 ---
@@ -431,7 +431,7 @@ Working days from authorisation to a fully delivered local server (Stages 0–5)
 ### 9.3 Transport and deployment
 
 - **stdio first** (Stage A): simplest security model (local process, local secrets), matches Claude Desktop / Claude Code usage. **Selected as default.**
-- **Streamable HTTP later** (Stage C/Stage 6): required only for team sharing; per the 2026-07-28 spec this now means a normal stateless HTTP workload with required headers [S4] + OAuth 2.1 authorisation (with `iss` validation and Client ID Metadata Documents rather than DCR) [S4]. Deferred — Stage 6 — because it multiplies the security surface (per-user token store, TLS, authorisation server) for a benefit the stakeholder does not need on day one.
+- **Streamable HTTP later** (Stage C/Stage 6): required only for team sharing; per the 2026-07-28 spec this now means a normal stateless HTTP workload with required headers [S4] + OAuth 2.1 authorisation (with `iss` validation and Client ID Metadata Documents rather than DCR) [S4]. Deferred — Stage 6 — because it multiplies the security surface (per-user token store, TLS, authorisation server) for a benefit the stakeholder does not need on day one. *(Historical rationale from the planning phase. Stage 6 has since been implemented; CIMD was deferred and PKCE is not used — see the implementation notes in [§14 Stage 6](#stage-6--remote-streamable-http--oauth-21-optional--45-days) and [docs/stage6-spike.md](stage6-spike.md).)*
 - Considered and rejected: WebSocket transports (no current official binding), SSE (deprecated since 2025-03-26 [S4]).
 
 ### 9.4 Alternatives for authentication (Reddit side)
@@ -605,6 +605,8 @@ The MCP roadmap itself flags large tool catalogues as an open problem ("progress
 
 OAuth 2.1 per the 2026-07-28 authorization spec: `iss` validation before code redemption, Client ID Metadata Documents (DCR deprecated) [S4]; per-user Reddit tokens encrypted at rest (AES-256-GCM, master key from environment/KMS); per-user rate budgets summing below the client-ID ceiling; TLS termination; audit log enriched with authenticated principal. (DPoP is on the MCP roadmap [S2] — adopt when the SDK ships it.)
 
+> **Implementation status (2026-11-22):** these controls shipped in Stage 6 with three corrections from [docs/stage6-spike.md](stage6-spike.md). (1) The AS is a trusted OIDC issuer with a pinned JWKS; the SDK 2.4.0 ships the Bearer gate/PRM helpers but **no token verifier**, so an in-house `jose` `OAuthTokenVerifier` enforces `iss`/`aud`/`exp`/`nbf`/`sub` and the signature. (2) **CIMD and PKCE are not used** — CIMD remains deferred, and Reddit does not document PKCE; onboarding `state` is HMAC-bound to the verified principal instead. (3) The "4 users × 25 QPM = 100" budget in §2.7 was the plan's C3 error: a **shared global bucket ≤ 100** is the hard client-ID-wide gate and per-user buckets are only additive fairness. The as-built design is in [docs/architecture.md](architecture.md#stage-6--remote-http-transport-implemented).
+
 ### 11.3 Secrets inventory and handling
 
 | Secret | Storage | Lifetime | Logged? |
@@ -751,6 +753,8 @@ Severity = Likelihood × Impact. Ordered by priority.
 
 ### Stage 6 — Remote Streamable HTTP + OAuth 2.1 (optional, ≈ 4–5 days)
 
+> **Status: IMPLEMENTED (2026-11-22).** The objective, components, testing and acceptance below are the **original plan** and are kept for design context. The as-built design — `createMcpHandler` + `toNodeHandler`, the two-layer auth model, the per-principal AES-256-GCM token store, the two-tier limiter, the new runtime dependencies (`@modelcontextprotocol/node`, `jose`), the corrected C1/C2/C3 verdicts, and the remaining deferred items — is in [docs/architecture.md](architecture.md#stage-6--remote-http-transport-implemented) and [docs/stage6-spike.md](stage6-spike.md). Deployment steps are in [README.md](../README.md#remote--http-deployment-stage-6).
+
 - **Objective**: team deployment over HTTP per the 2026-07-28 transport + authorization spec.
 - **Components**: `http.ts` (SDK Streamable HTTP), OAuth 2.1 authorisation (`iss` validation, Client ID Metadata Documents), per-user encrypted token store, per-user rate budgets, TLS.
 - **Risks**: security surface multiplies (§11.2); spec churn.
@@ -809,7 +813,7 @@ Severity = Likelihood × Impact. Ordered by priority.
 | Q6 | Runtime preference (Node vs Bun)? | Packaging/docs | Node (SDK supports all three [S6]) | Stakeholder, Stage 0 |
 | Q7 | Password grant still functional for script apps post-policy? | Legacy fallback viability | Unknown — **not relied upon** | Stage 1 probe; documented result |
 | Q8 | Exact OAuth scopes for some mod endpoints (`ban`/`mute`/`moderated-list`) | Appendix B correctness | Best-documented mapping, marked | Stage 1 scope probe (`GET /api/v1/scopes` + endpoint probes) |
-| Q9 | Is Stage 6 (remote) actually wanted, and when? | Scope | Deferred until local v1.0 proves value | Stakeholder, post-Stage 5 |
+| Q9 | Is Stage 6 (remote) actually wanted, and when? | Scope | **Implemented** after v1.0.0 (originally deferred in this plan); see [docs/architecture.md §Stage 6](architecture.md#stage-6--remote-http-transport-implemented) | Resolved — shipped in Stage 6 |
 | Q10 | Final posture on vote tools (implement-gated vs exclude, as `jordanburke` chose [S15]) | Policy risk appetite | Implement, gated + confirmed + capped (stakeholder's "all tools" instruction) | Stakeholder sign-off at Stage 3 |
 | Q11 | Post-2027-03 continuity: Devvit companion? Reddit for Researchers (if academic)? Commercial request? | Long-term value of the codebase | None decided; adapter seam preserves optionality | Decision point ~2027-02 [S11] |
 
@@ -944,8 +948,8 @@ Authorisation URL pattern (Stage 3 `login`): `https://www.reddit.com/api/v1/auth
 | `REDDIT_REFRESH_TOKEN` | file | Preferred: read from `0600` token file written by `login` |
 | `REDDIT_USERNAME` / `REDDIT_PASSWORD` | unset | **Legacy script-app mode only** (§9.4); discouraged |
 | `REDDIT_USER_AGENT` | `reddit-mcp-server/<ver> (by /u/<app-account>)` | Honest identification per Developer Terms |
-| `MCP_TRANSPORT` | `stdio` | `stdio` \| `http` (Stage 6) |
-| `MCP_HTTP_PORT` | `3000` | Stage 6 |
+| `MCP_TRANSPORT` | `stdio` | `stdio` \| `http` — HTTP implemented in Stage 6 |
+| `MCP_HTTP_PORT` | `3000` | HTTP mode; listener port |
 | `REDDIT_RATE_LIMIT_QPM` | `60` | Must be ≤ 100 (validated) |
 | `REDDIT_ENABLE_WRITE` | `false` | Gate: write domain |
 | `REDDIT_ENABLE_INTERACTIONS` | `false` | Gate: vote/save/subscribe |
@@ -959,6 +963,8 @@ Authorisation URL pattern (Stage 3 `login`): `https://www.reddit.com/api/v1/auth
 | `REDDIT_WRITE_MIN_INTERVAL_MS` | `15000` | Minimum spacing between mutations |
 | `LOG_LEVEL` | `info` | pino level; redaction always on |
 | `REDDIT_LIVE_TESTS` | unset | Enables opt-in live test suite |
+
+> **Stage 6 HTTP-mode variables (implemented; see [.env.example](../.env.example)).** All are ignored in stdio mode. Required in HTTP mode: `MCP_PUBLIC_URL` (absolute `https://`), `MCP_OAUTH_ISSUER`, `MCP_OAUTH_AUDIENCE`, and one of `MCP_TOKEN_KEY` / `MCP_TOKEN_KEY_FILE`. Optional: `MCP_OAUTH_JWKS_URL`, `MCP_TOKEN_KEY_ID`, `MCP_TOKEN_STORE_DIR` (default `~/.config/reddit-mcp-server/tokens`), `MCP_GLOBAL_QPM` (default 80), `MCP_PER_USER_QPM` (default 25), `MCP_HTTP_HOST` (default `127.0.0.1`), `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`, `MCP_TRUST_PROXY`, `MCP_DEV_INSECURE_HTTP`, `MCP_PRINCIPAL_SALT` (read directly by `src/auth/principal.ts` for stable audit digests), and `REDDIT_TOKEN_STORE` (`file` implemented; `keychain` declared but deferred). Never commit real key material, secrets or salt values. See [README.md](../README.md#remote--http-deployment-stage-6).
 
 ---
 

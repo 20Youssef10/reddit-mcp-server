@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **implemented** architecture of `reddit-mcp-server` v1.0.0 and records the design decisions and deviations made during implementation. The authoritative requirements source is [research-and-plan.md](research-and-plan.md); this file reflects what was actually built.
+This document describes the **implemented** architecture of `reddit-mcp-server` v1.0.0 and records the design decisions and deviations made during implementation. The authoritative requirements source is [research-and-plan.md](research-and-plan.md); this file reflects what was actually built. Both transports are implemented: local stdio (the default) and the Stage 6 stateless Streamable HTTP / OAuth 2.1 resource server, documented in [Stage 6](#stage-6--remote-http-transport-implemented) below and verified against the installed SDK in [stage6-spike.md](stage6-spike.md).
 
 ## Layered view
 
@@ -97,7 +97,7 @@ Caps and 15 s spacing apply to content-creating mutations (posts, comments, edit
 - **Protocol tests**: the real `serveStdio` path over in-memory transports, in both eras, asserting wire-visible behaviours (resultType, gating, error taxonomy, AC-2/AC-3/AC-6).
 - **E2E**: spawns the built `dist/index.js` via the SDK's `StdioClientTransport` — the exact way MCP hosts run it.
 - **Live suite** (`tests/live/`): opt-in (`REDDIT_LIVE_TESTS=1`), never fakes a pass; skips with an explicit reason when credentials are absent.
-- **Coverage**: `src/index.ts` is excluded from in-process coverage — it is the process entrypoint exercised behaviourally by the spawned e2e suite, which in-process coverage cannot observe. `src/cli.ts` is covered in-process (`tests/unit/cli.test.ts`); `src/http.ts` no longer exists (Stage 6 deferred).
+- **Coverage**: `src/index.ts` is excluded from in-process coverage — it is the process entrypoint exercised behaviourally by the spawned e2e suite, which in-process coverage cannot observe. `src/cli.ts` (`tests/unit/cli.test.ts`, `tests/unit/cli-store.test.ts`) and the Stage 6 surface — `src/http.ts`, `src/auth/**`, `src/store/**` — are covered in-process (`tests/protocol/http-transport.test.ts`, `tests/protocol/oauth-protocol.test.ts`, `tests/protocol/multi-principal.test.ts`, `tests/unit/auth-*.test.ts`, `tests/unit/token-store.test.ts`, `tests/unit/principal.test.ts`, `tests/unit/rate-limit.test.ts`).
 - **Conformance** (`tests/protocol/conformance.test.ts`): asserts cache fields on `server/discover` and `tools/list` in the modern era, their *absence* in the legacy era, metadata-only per-result hints on `tools/call`, the canonical budget line, untrusted markers, and the status resource.
 
 ## Compatibility matrix (P3-15)
@@ -128,8 +128,81 @@ These are places where the plan's text and SDK v2.4.0 / platform reality disagre
 4. **Safeguard scope** as described above.
 5. **`reddit_mod_modmail_list` cursor** — new modmail's pagination uses different semantics; v1 returns a single recent page (documented in the tool description).
 6. **`modconfig` scope** is requested with the mod gate (Appendix A marked it "verify" for nsfw/spoiler states). The mapping is **source-derived** from `reddit_mod_set_post_moderation`'s declared `requiredScopes`, not confirmed against Reddit: a live scope probe is still required. With real credentials, run `npm run build && node dist/cli.js scopes` and compare the output with [docs/scope-matrix.md](scope-matrix.md), then upgrade the relevant cell tags from `source-only` to `verified`. No live verification has been performed.
-7. **Stage 6 (Streamable HTTP)** is intentionally not implemented in v1.0.0 — the plan deferred it as optional (+4–5 days); `MCP_TRANSPORT=http` fails fast with guidance rather than silently misbehaving.
+7. **Stage 6 (Streamable HTTP)** was deferred in the original v1.0.0 plan (+4–5 days) and shipped as a throw-only `MCP_TRANSPORT=http` stub. That deferral is now historical: Stage 6 is **implemented** as described below. The plan text is preserved in [research-and-plan.md](research-and-plan.md) as the design basis, with implementation-status notes added.
 
-## Stage 6 (planned, not in v1.0.0)
+## Stage 6 — remote HTTP transport (IMPLEMENTED)
 
-Remote Streamable HTTP per the 2026-07-28 transport: SDK's `createMcpHandler` + a Node HTTP server with `PerRequestHTTPServerTransport` (stateless, `Mcp-Method`/`Mcp-Name` headers), OAuth 2.1 authorisation with RFC 9207 `iss` validation and Client ID Metadata Documents, per-user encrypted token store (AES-256-GCM), per-user rate budgets summing below the 100 QPM client-ID ceiling, TLS termination. The tool/service layers are shared as-is; only the entrypoint and token store change. See plan §14 Stage 6.
+Stage 6 adds the second deployment mode without changing the tool/service layer contracts. The stdio transport/protocol surface is unchanged and fully re-verified (shared modules — F-02 auth, logger and safeguards — did change); `MCP_TRANSPORT=http` selects the new entrypoint after full config validation (`loadConfig(..., { requireHttpConfig: true })` in `src/index.ts`). `src/http.ts` hosts a **stateless** Streamable HTTP listener; the per-request factory builds a fresh `McpServer` inside the request context so every tool, cache, limiter, safeguard and audit layer sees the authenticated principal.
+
+**Two runtime dependencies were added** for this stage (previously the runtime tree was SDK + Zod + pino only):
+
+| Dependency | Version | Why |
+|---|---|---|
+| `@modelcontextprotocol/node` | `^2.1.2` | `toNodeHandler` — adapts the SDK's web-standard `handler.fetch` to `node:http` (the spike confirmed this adapter was not installed and is required for Node mounting). |
+| `jose` | `^6.2.18` | JWT signature/JWKS verification in the resource server (previously present only transitively through the dev dep `@modelcontextprotocol/client`; promoted to a direct runtime dep so production installs keep it). |
+
+### Two-layer authentication
+
+The two credential layers are deliberately kept separate:
+
+1. **L1 — MCP bearer token (JWT).** An authorization server **we control / trust** (a real OIDC AS, not Reddit) issues a short-lived JWT. The MCP server is an OAuth 2.1 **Resource Server**: the SDK's `requireBearerAuth` gate runs on `/mcp`, and `src/auth/verify.ts` implements the `OAuthTokenVerifier` the SDK deliberately omits. `jose` verifies `RS256`/`ES256` signatures against a pinned JWKS, enforces `iss`, `aud` (RFC 8707 resource restriction), `exp`, `nbf` and `sub`, with clock skew capped at 60 s. Issuer discovery happens at most once with SSRF guards and must match `MCP_OAUTH_ISSUER` byte-for-byte; `MCP_OAUTH_JWKS_URL` pins the key set and skips discovery. Every rejection is one uniform, secret-free `invalid_token` error so the SDK can emit a `WWW-Authenticate: Bearer … resource_metadata=…` challenge. `AuthInfo.expiresAt` is always populated (the SDK rejects tokens without it), and `AuthInfo.extra.principal` is built only by `principalFromClaims()` from verified claims — never from a tool argument.
+2. **L2 — Reddit refresh token (opaque).** Reddit access/refresh tokens are opaque strings and Reddit is **not** an OIDC/JWT issuer (no `iss`, no JWKS, no discovery). They are never accepted as MCP bearer tokens. Onboarding writes a linked account's refresh token to the encrypted per-principal store (below). On HTTP tool calls the verified principal's token is selected from that store through `PerPrincipalTokenManagerProvider` (`src/store/per-principal-token-manager.ts`), which writes rotation back to the encrypted store and fails closed on missing/`needsRelink` records; upstream calls still use the app's `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`. The stdio path keeps its single shared `TokenManager` bound to the 0600 auth file, unchanged.
+
+Do not point Protected Resource Metadata or AS metadata at Reddit — it would be incorrect.
+
+### Transport wiring
+
+`createMcpHandler(factory, { legacy: "stateless", responseMode: "auto", … })` from `@modelcontextprotocol/server` is the entry point; `toNodeHandler(handler)` from `@modelcontextprotocol/node` mounts it on `node:http`. There is no `sessionIdGenerator`, so `Mcp-Session-Id` never appears on the wire. The factory receives `ctx.authInfo`, and the whole exchange runs inside `runWithContext({ scope, principal }, …)`. Shutdown (`close()`) drains in-flight requests and calls `handler.close()`, mirroring `serveStdio`'s handle.
+
+Discovery/onboarding routes are dispatched before the MCP gate: `GET /.well-known/oauth-protected-resource` returns RFC 9728 Protected Resource Metadata, `GET /.well-known/oauth-authorization-server` returns minimal RFC 8414 metadata for **our** AS, `/oauth/start` and `/oauth/callback` run the hosted link flow, and `GET /healthz` / `GET /readyz` are unauthenticated probes (readiness checks config, master key, token-store writability and JWKS reachability). Only `/mcp` (POST/GET/DELETE) is behind `requireBearerAuth`. OAuth discovery is HTTP-layer only — `server/discover` has no auth fields in SDK 2.4.0 and is not used to advertise any of this.
+
+**Corrected wire headers (modern 2026-07-28 path):** `Content-Type: application/json`, `MCP-Protocol-Version` and `Mcp-Method` are required on modern request POSTs (`Mcp-Name` only when it mirrors `params.name`/`uri`/`taskId`); `Authorization: Bearer …` is read by the gate **before** `handler.fetch`; `WWW-Authenticate` is emitted with `resource_metadata` on 401/403. `Mcp-Session-Id` and `Last-Event-ID` are *not* used on this stateless path (the legacy stateful transport still knows `Mcp-Session-Id`). Tokens in the query string are rejected with 400.
+
+### State-bound onboarding (no PKCE)
+
+`src/auth/onboarding.ts` links a Reddit account to an already-authenticated principal. Reddit does **not** document PKCE (the spike verified the canonical OAuth wiki and the current login code sends no `code_challenge`); therefore **no PKCE parameters are generated or sent**. Instead the CSRF `state` is a signed, single-use token: an HMAC (domain-separated from the token-store key) binds the principal id, exact `redirect_uri`, a 5-minute expiry and a random nonce; the callback verifies the signature and those bindings in constant time, consumes the nonce atomically, redeems the code, resolves the Reddit username from `GET /api/v1/me`, and stores the token under the verified principal id. No identity is ever inferred from the callback arguments or the Reddit username. The redirect URI is derived byte-for-byte from `MCP_PUBLIC_URL`.
+
+### Per-principal token store
+
+`src/store/token-store.ts` + `src/store/keyring.ts` implement `FileTokenStore`: records under `MCP_TOKEN_STORE_DIR/users/<sha256(principalId)>.json` (dirs `0700`, files `0600`). Only the refresh token is encrypted — **AES-256-GCM with a fresh 96-bit nonce per write**, and GCM **AAD binds the principal id and the record version**, so a ciphertext cannot be moved to another principal or downgraded to another schema without detection. Metadata (username, granted scopes, timestamps, public `kid`) stays plaintext so `list()` never decrypts or returns a secret. Writes are atomic (temp → fsync → rename → fsync dir) with per-principal single-flight and `updatedAt` optimistic concurrency. The `Keyring` supports `kid`-based **dual-read rotation** with lazy re-encryption of records written under a retired key. Every integrity/identity failure collapses to one generic `AUTH_REQUIRED` error. `unlink()` removes the local record and makes a best-effort RFC 7009 revocation call to Reddit (never blocking local deletion). `migrateV1Record()` converts the legacy single-user `auth.json` to a v2 record and requires an **explicit** `--principal` id — a v1 token is never auto-bound.
+
+### Two-tier rate limiting
+
+`TwoTierRateLimiter` in `src/reddit/rate-limit.ts` keeps the **single shared global bucket** as the hard Reddit client-ID ceiling (`MCP_GLOBAL_QPM`, ≤ 100) and adds **per-principal fairness buckets** (`MCP_PER_USER_QPM`, ≤ 100) on top. This is the correct resolution of the plan's C3 concern (see below): independent per-user buckets alone cannot enforce a client-ID-wide cap. Feedback (`X-Ratelimit-*`), 429 handling and backoff update both tiers; stdio keeps the legacy single `RateLimiter` and is unchanged.
+
+### Principal scoping of shared layers
+
+The verified `Principal` flows through `AsyncLocalStorage` (`src/util/request-context.ts`) into every shared service:
+
+- **Cache** — `userCacheKey()` namespaces user-scoped entries as `<principalId>:user:…`; `invalidateUserScoped(id)` evicts only that principal.
+- **Safeguards** — caps/history and `lastMutationAt` are keyed by principal id (anonymous/stdio state keeps the legacy top-level shape).
+- **Audit** — records `principalHash` (an HMAC digest), never the raw id or subject (PII); `MCP_PRINCIPAL_SALT` makes that digest stable across restarts.
+- **Tool availability** — `createMcpServerInstance(deps, principal)` computes availability, `tools/list`, `instructions` and the status resource from that principal's stored scopes; `getOrCreatePerPrincipalServer()` caches instances by principal id + a scope fingerprint and supports invalidation on relink/scope change.
+
+### TLS offload guidance
+
+Terminate TLS at a reverse proxy and let Node bind loopback (`MCP_HTTP_HOST` defaults to `127.0.0.1`). A non-loopback bind is refused unless the operator explicitly sets `MCP_HTTP_HOST` (an intentional opt-in, not a recommendation). Host/Forwarded-Host and Origin are validated before any protocol work (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`); set `MCP_TRUST_PROXY=true` only when the proxy sets `X-Forwarded-Host` and strips client-supplied values. `MCP_PUBLIC_URL` must be an absolute `https://` URL in production; `http://` is accepted only for loopback hosts with `MCP_DEV_INSECURE_HTTP=true` (local development). `MCP_PRINCIPAL_SALT`, the token key and client secrets must never be logged; `describeConfig()` deliberately omits them.
+
+### Corrected findings from the Stage 6 spike
+
+The [verification spike](stage6-spike.md) checked three suspected errors in the plan/architecture text against the actually installed SDK 2.4.0. The implemented design reflects the corrected verdicts:
+
+- **C1 — PARTLY FALSE / mis-composed.** `createMcpHandler` and `PerRequestHTTPServerTransport` both exist but are *alternative composition levels*, not one API; Node mounting needs the then-uninstalled `@modelcontextprotocol/node`; and `Mcp-Session-Id` still exists for legacy stateful transports (just not on the stateless modern path). The old paragraph that named `createMcpHandler` + `PerRequestHTTPServerTransport` together was rewritten to `createMcpHandler(..., { legacy: "stateless" })` + `toNodeHandler` + `requireBearerAuth` + `oauthMetadataResponse`, with the corrected header list above.
+- **C2 — DIRECTIONALLY RIGHT, but overstated.** Reddit is not an OIDC/JWT/iss Authorization Server, but SDK 2.4.0 ships a full **Resource Server** toolkit (Bearer gate, PRM builder/response, `WWW-Authenticate`, scope challenges, RFC 8707 resource checks); it does **not** ship a token verifier. The implementation uses the three-party model: our AS issues verifiable JWTs, this server is the RS, Reddit is an opaque-token upstream. No PRM/AS metadata points at Reddit.
+- **C3 — CORRECT.** Per-user buckets cannot enforce a client-ID-wide 100 QPM ceiling; the shared global bucket is kept as the hard gate and per-user buckets are strictly additive fairness. `REDDIT_RATE_LIMIT_QPM`/`MCP_GLOBAL_QPM` are validated ≤ 100.
+
+### Still deferred (not part of Stage 6)
+
+- The `reddit://status` resource remains as implemented (secret-free availability snapshot); it is unchanged by Stage 6.
+- **MRTR / `input_required` confirmations remain deferred** (P2-11, see [above](#mrtr--input_required-decision-p2-11-defer)): `confirm: z.literal(true)` is still used on the four high-impact tools. Stage 6 adds no re-entrancy-safe handler redesign.
+- **OS keychain token storage** is deferred: `REDDIT_TOKEN_STORE=keychain` is declared but only `file` is implemented.
+- **Content Resources and Prompts** are deferred: only the `reddit://status` resource is registered; no prompt surface is exposed.
+- **Client ID Metadata Documents (CIMD)** are deferred: the AS is configured via issuer/JWKS, not advertised as a CIMD-backed client registration flow.
+- DPoP remains a roadmap item (S2); adopt when the SDK ships it.
+
+### Residual risks (Stage 6 security review)
+
+- **DNS answers are validated but not pinned into the actual fetch (DNS-rebinding window).** OAuth discovery and JWKS fetches check the resolved addresses (HTTPS-only, no credentials, loopback/private/link-local/metadata/CGNAT/IPv6-special ranges rejected, ≤2 redirects, ≤64 KiB, 3 s deadline), then hand the URL to `fetch`, which resolves it a second time. A hostile or compromised resolver can return a permitted address to the check and a private address to the connection. The SDK/undici path does not expose a way to consume the checked IP directly, so the residual window is mitigated operationally: **pin `MCP_OAUTH_JWKS_URL` in production** to a trusted, operator-controlled URL. A pinned URL is trusted configuration and bypasses discovery and its DNS checks entirely (see `tests/unit/ssrf-policy.test.ts`).
+- **A `needsRelink` record does not evict an already-cached manager.** The flag is evaluated when a principal's `TokenManager` is first resolved from the encrypted store: a record marked `needsRelink` at that point fails closed with one secret-free `AUTH_REQUIRED` error. If the record is marked afterwards (for example, revoked out of band in another process), the cached manager remains in the bounded LRU until it is invalidated on unlink/scope change or the process restarts. It is not silently reused with a valid upstream session — Reddit rejects the now-invalid refresh token at its token endpoint and the call fails closed, with no fallback to the shared/env token. Mitigate by unlinking/invalidating the affected principal (or restarting the server) after any out-of-band revocation.
+- **Token managers are process-local; multi-process deployments have no shared invalidation.** `PerPrincipalTokenManagerProvider` (`src/store/per-principal-token-manager.ts`) caches one `TokenManager` per verified principal in a bounded in-process LRU (default 100 entries, `DEFAULT_TOKEN_MANAGER_CACHE_SIZE`); a cache hit never re-reads the encrypted store. Each HTTP replica therefore holds its own view: a refresh-token rotation written back by one process, or an unlink/scope-change invalidation applied in one process, is not observed by other processes until their entry is LRU-evicted or the process restarts. There is no cross-process coordination, but there is no shared token either — managers are bound to a single verified principal and records stay encrypted on disk, so this is an operational consistency limit with **no cross-principal bleed**, not an authorisation gap. Mitigate by invalidating the affected principal on every instance, or restarting all instances, after rotation/unlink or token-store key changes (see the Stage 6 runbooks).
+- **Plain-console fatal messages are routed through `redactSecrets()` (RESOLVED).** Pino log paths are fully covered — `REDACTION_PATHS` censors secret fields at root/depth 1/depth 2 and the custom sink applies `redactSecrets()` to the serialized line — and the process-entrypoint fatal path is now too: `src/index.ts`'s `main().catch()` passes its final startup-failure message through `redactSecrets(message, literalSecrets)`, including literal env values (`REDDIT_CLIENT_SECRET`, `REDDIT_REFRESH_TOKEN`, `REDDIT_PASSWORD`, `MCP_TOKEN_KEY`), before the single `console.error`. Nothing is written to stdout and the exit code stays 1. This closes the previously tracked startup-stderr redaction gap.

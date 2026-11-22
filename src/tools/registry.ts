@@ -18,7 +18,16 @@ import type { z } from "zod";
 import type { ToolProfile } from "../config/index.js";
 import { RedditError, type RedditErrorMetadata } from "../reddit/errors.js";
 import { withMutationLock } from "../util/mutation-lock.js";
-import { runWithScope, type RequestScope } from "../util/request-context.js";
+import {
+  getContext,
+  getPrincipal,
+  runWithContext,
+  runWithScope,
+  type RequestScope,
+} from "../util/request-context.js";
+import { auditAttribution, type RequestIdentity } from "../services/audit.js";
+import { createHash } from "node:crypto";
+import type { Principal } from "../auth/principal.js";
 import { makeToolEnvelope, type ToolContext, type ToolSpec, type ToolDomain } from "./define.js";
 import { outputBudgetFields, untrustedFieldsFromSchema } from "./views.js";
 import { getMeTool } from "./read/get-me.js";
@@ -151,6 +160,43 @@ export function selectTools(availability: ToolAvailabilityInput): ToolSpec[] {
 }
 
 /**
+ * Resolve the tool surface for ONE principal from the boot-time base config.
+ *
+ * Gates and profile remain server-wide configuration, but user-auth presence
+ * and granted Reddit scopes come from the principal's stored token record —
+ * NOT from a single boot-time value. A principal with no stored scopes falls
+ * back to the base scope info (stdio: "unknown" -> no scope-based hiding).
+ */
+export function availabilityForPrincipal(
+  base: ToolAvailabilityInput,
+  principal?: Principal,
+): ToolAvailabilityInput {
+  if (principal === undefined) return base;
+  return {
+    ...base,
+    userAuthAvailable: true,
+    grantedScopes: principal.redditScopes ?? base.grantedScopes,
+  };
+}
+
+/** Filtered, ordered tool list for a specific principal. */
+export function selectToolsForPrincipal(base: ToolAvailabilityInput, principal?: Principal): ToolSpec[] {
+  return selectTools(availabilityForPrincipal(base, principal));
+}
+
+/**
+ * Stable fingerprint of the scope portion of a principal's availability.
+ * Used to key the per-principal McpServer LRU cache so a relink/scope change
+ * produces a new instance (and a fresh tools/list) instead of stale tools.
+ * Never emits raw scope values.
+ */
+export function scopesFingerprint(scopes?: readonly string[]): string {
+  if (scopes === undefined || scopes.length === 0) return "unknown";
+  const canonical = [...scopes].map((s) => s.trim()).sort().join(",");
+  return createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
  * Secret-free availability snapshot (H7 + P2-12). The one structured source for
  * both the server `instructions` string and the `reddit://status` resource, so
  * the two cannot drift. NEVER includes raw granted scope values, tokens or
@@ -241,9 +287,22 @@ export function registerTools(
         annotations: spec.annotations,
       },
       async (rawInput: Record<string, unknown>) => {
-        // Re-validate availability at call time (defense in depth: a client
-        // could call a tool listed under an older configuration).
-        if (!gateEnabled(spec, availability.gates)) {
+        // Stage 6: identity is ALWAYS server-resolved — the request context
+        // bound by the trusted transport, else the per-principal ToolContext.
+        // Client-supplied identity arguments are never consulted here.
+        const principal = getPrincipal() ?? ctx.principal;
+        const callAvailability = availabilityForPrincipal(availability, principal);
+        const requestIdentity: RequestIdentity | undefined = (() => {
+          const c = getContext() as (NonNullable<ReturnType<typeof getContext>> & RequestIdentity) | undefined;
+          if (c === undefined || (c.clientId === undefined && c.requestId === undefined)) return undefined;
+          return { clientId: c.clientId, requestId: c.requestId };
+        })();
+        const attribution = auditAttribution(principal, requestIdentity);
+
+        // Re-validate availability at call time against THIS principal's
+        // scopes/gates (defense in depth: a stale/older tools/list or a direct
+        // call must not bypass scope-based hiding).
+        if (!gateEnabled(spec, callAvailability.gates)) {
           const envVar = spec.gate === undefined ? undefined : `REDDIT_ENABLE_${spec.gate.toUpperCase()}`;
           return errorResult(
             spec.gate === undefined
@@ -259,12 +318,24 @@ export function registerTools(
             },
           );
         }
-        if (spec.requiresUserAuth && !availability.userAuthAvailable) {
+        if (spec.requiresUserAuth && !callAvailability.userAuthAvailable) {
           return errorResult(
             "This tool needs an authorised Reddit user. Run `npm run login`, then restart the server.",
             {
               code: "AUTH_REQUIRED",
               hint: "Run `npm run login`, then restart the server.",
+            },
+          );
+        }
+        if (!scopesGranted(spec, callAvailability.grantedScopes)) {
+          // A principal cannot invoke a tool hidden for its scope set, even by
+          // calling it directly by name (it is not registered on their server).
+          return errorResult(
+            "This tool is not available for the current Reddit authorisation (required scopes were not granted).",
+            {
+              code: "SCOPE_MISSING",
+              requiredScopes: spec.requiredScopes,
+              hint: "Re-link the Reddit account with the required scopes, then retry.",
             },
           );
         }
@@ -275,18 +346,18 @@ export function registerTools(
         // so the adapter can classify a 403 without cross-talk from a
         // concurrent tool call with different scopes.
         const scope: RequestScope = { requiredScopes: spec.requiredScopes, gate: spec.gate };
-        const execute = (): Promise<ReturnType<typeof makeToolEnvelope>> =>
-          runWithScope(scope, async () => {
-            try {
-              if (spec.safeguard) ctx.safeguards.check(spec.safeguard);
+        const body = async (): Promise<ReturnType<typeof makeToolEnvelope>> => {
+          try {
+              if (spec.safeguard) ctx.safeguards.check(spec.safeguard, principal?.id);
               const parsed = spec.inputSchema.parse(rawInput ?? {});
               const ok = await spec.handler(parsed, ctx);
-              if (spec.safeguard) ctx.safeguards.record(spec.safeguard);
+              if (spec.safeguard) ctx.safeguards.record(spec.safeguard, principal?.id);
               if (spec.mutating) {
                 const auditOk = await ctx.audit.record({
                   timestamp: new Date().toISOString(),
                   tool: spec.name,
                   user: ctx.username,
+                  ...attribution,
                   arguments: auditArgs,
                   outcome: "success",
                   detail: summarizeOk(ok.data),
@@ -295,9 +366,11 @@ export function registerTools(
                   // Audit is fail-open: one structured ERROR, no args/secrets.
                   ctx.logger.error({ tool: spec.name, outcome: "success" }, "audit write failed");
                 }
-                // A successful write makes cached user-scoped GETs stale immediately
-                // (well before their TTL) — the next read must re-fetch (H1).
-                ctx.cache.invalidateUserScoped();
+                // A successful write makes this principal's cached user-scoped
+                // GETs stale immediately (well before their TTL) — the next read
+                // must re-fetch (H1). Stdio (no principal) keeps the legacy
+                // all-user-keys invalidation.
+                ctx.cache.invalidateUserScoped(principal?.id);
               }
               // P1-7: validate against the SAME schema advertised in tools/list
               // BEFORE emitting structuredContent. A handler/schema drift is a
@@ -334,6 +407,7 @@ export function registerTools(
                   timestamp: new Date().toISOString(),
                   tool: spec.name,
                   user: ctx.username,
+                  ...attribution,
                   arguments: auditArgs,
                   outcome: "error",
                   errorCode: outcome?.code ?? "UNKNOWN",
@@ -377,9 +451,17 @@ export function registerTools(
                       code: "INTERNAL",
                       hint: "The failure was logged server-side; no details are exposed.",
                     };
-              return errorResult(message, metadata);
-            }
-          });
+          return errorResult(message, metadata);
+        }
+        };
+        // Bind the resolved principal too, so cache keys, per-user rate limits
+        // and safeguards see the same identity even if the transport did not
+        // set an outer request context. Stdio (no principal) uses runWithScope
+        // exactly as before.
+        const execute = (): Promise<ReturnType<typeof makeToolEnvelope>> =>
+          principal !== undefined
+            ? runWithContext({ scope, principal }, body)
+            : runWithScope(scope, body);
 
         // F-01: safeguarded mutations go through one per-process promise chain
         // spanning check -> handler -> record. No two guarded calls can
