@@ -13,6 +13,8 @@ The design was checked against the actually installed SDK in
 [docs/stage6-spike.md](docs/stage6-spike.md) (corrected C1/C2/C3 verdicts), and is
 described in [docs/architecture.md](docs/architecture.md#stage-6--remote-http-transport-implemented).
 
+Source for this release: [20Youssef10/reddit-mcp-server](https://github.com/20Youssef10/reddit-mcp-server), tag `v1.1.0` (commit `07a82d2`).
+
 ### Added
 - **Stateless Streamable HTTP transport** (`MCP_TRANSPORT=http`): the SDK's
   `createMcpHandler(factory, { legacy: "stateless", responseMode: "auto" })` plus

@@ -1,6 +1,10 @@
 # reddit-mcp-server
 
+[![CI](https://github.com/20Youssef10/reddit-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/20Youssef10/reddit-mcp-server/actions/workflows/ci.yml)
+
 A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit â€” read, write, interaction and moderation tools for AI assistants, built on the official TypeScript SDK (`@modelcontextprotocol/server` v2.4.0, MCP specification **2026-07-28**, with backwards-compatible serving for 2025-era clients).
+
+**Repository:** [20Youssef10/reddit-mcp-server](https://github.com/20Youssef10/reddit-mcp-server)
 
 - **39 tools across four gated domains**: 14 read, 7 write, 5 interactions (vote/save/subscribe), 13 moderation
 - **Safe by default**: every mutating domain is behind a feature gate, OFF by default
@@ -15,11 +19,20 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for Reddit â€
 
 ## Quick start
 
+Clone and build from source:
+
 ```bash
+git clone https://github.com/20Youssef10/reddit-mcp-server.git
+cd reddit-mcp-server
 npm install
 npm run build
 npm test          # 598 tests across 46 files; add -- --coverage for the coverage report
 ```
+
+The binary is named `reddit-mcp-server`, so the intended npm invocation is
+`npx reddit-mcp-server` if this project is published. The npm name is currently
+held by a different package, so use the source install above; no npm release is
+claimed here. The stdio quick start below is unchanged.
 
 Configure credentials (from https://www.reddit.com/prefs/apps):
 
