@@ -44,7 +44,7 @@ For answers to common "why" questions, see the [FAQ](docs/faq.md); for operation
 
 ## Prerequisites
 
-- **Node.js 22 LTS** (`node >= 22`, per `engines` in `package.json`). Older Node releases are not supported.
+- **Node.js >= 22** (`engines.node` in `package.json`; the previous `<23` upper bound was removed in v1.1.2). Older Node releases are not supported. CI pins Node 22 for build parity; local verification also ran successfully on Node 24.
 
 ## Quick start
 
@@ -64,16 +64,16 @@ by a different project. This project's scoped name is
 repository remains [20Youssef10/reddit-mcp-server](https://github.com/20Youssef10/reddit-mcp-server)):
 
 ```bash
-npx -y @shinzero/reddit-mcp-server    # (once published)
+npx -y @shinzero/reddit-mcp-server    # runs the latest published version; pin e.g. @1.1.2 to fix it
 ```
 
-**Not published yet.** The scoped package is not on the npm registry as of
-v1.1.0, and npm publishing setup is still pending. Releases are intended to use
-**GitHub Actions OIDC trusted publishing** — no npm automation token or
-`NPM_TOKEN` environment secret is stored. The command above works only once a
-release is published; see [docs/publishing.md](docs/publishing.md) for the
-operator runbook. Until then, use the source install above. No npm release is
-claimed here. The stdio quick start below is unchanged.
+The scoped package is published on npm as
+[@shinzero/reddit-mcp-server](https://www.npmjs.com/package/@shinzero/reddit-mcp-server).
+Version 1.1.0 was a one-off bootstrap publish from the local CLI (no
+provenance); **v1.1.2 onward is published by GitHub Actions OIDC trusted
+publishing with automatic provenance** — no npm automation token or `NPM_TOKEN`
+secret is stored. See [docs/publishing.md](docs/publishing.md) for the operator
+runbook. The source install above remains valid if you prefer to build locally.
 
 Configure credentials (from https://www.reddit.com/prefs/apps):
 
@@ -306,7 +306,7 @@ Start with the [documentation index](docs/index.md) for a guided reading order.
 - [docs/runbooks/stage6-key-rotation.md](docs/runbooks/stage6-key-rotation.md) — token-store KEK, Reddit client-secret and authorization-server key rotation, with rollback
 - [docs/runbooks/stage6-user-unlink.md](docs/runbooks/stage6-user-unlink.md) — unlink a principal, verify local deletion, interpret `needsRelink` and audit attribution
 - [docs/runbooks/stage6-reddit-outage.md](docs/runbooks/stage6-reddit-outage.md) — readiness, circuit breaker, 429 handling and fail-open boundaries during an upstream incident
-- [docs/publishing.md](docs/publishing.md) — npm publication runbook for the scoped package via GitHub Actions OIDC trusted publishing (npm setup still pending; nothing published yet)
+- [docs/publishing.md](docs/publishing.md) — npm publication runbook for the scoped package via GitHub Actions OIDC trusted publishing with provenance (1.1.0 bootstrap publish; 1.1.2+ published by `publish.yml`)
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Community

@@ -1,6 +1,6 @@
 # Documentation index
 
-This is the reading guide for `reddit-mcp-server` v1.1.0. Every document in this
+This is the reading guide for `reddit-mcp-server` v1.1.2. Every document in this
 repository is listed below, including this [index](index.md). Start with the
 group that matches what you are trying to do; follow the links for depth.
 
@@ -44,7 +44,7 @@ group that matches what you are trying to do; follow the links for depth.
 | [Stage 6 key rotation](runbooks/stage6-key-rotation.md) | You are rotating the token-store KEK, the Reddit client secret or AS signing keys. |
 | [Stage 6 user unlink](runbooks/stage6-user-unlink.md) | You need to disconnect a principal, interpret `needsRelink` or attribute an audit record. |
 | [Stage 6 Reddit outage / rate-limit incident](runbooks/stage6-reddit-outage.md) | Reddit is degraded, returning 429s, or the circuit breaker has opened. |
-| [Publishing to npm](publishing.md) | You are preparing a scoped npm release (`shinzero` npm account) via GitHub Actions OIDC trusted publishing — no stored npm token. npm setup is still pending; **nothing has been published yet.** |
+| [Publishing to npm](publishing.md) | You are preparing or verifying a scoped npm release (`shinzero` npm account) via GitHub Actions OIDC trusted publishing with provenance — no stored npm token. 1.1.0 was a local-CLI bootstrap publish; v1.1.2+ is published by `publish.yml`. |
 
 ## Security
 

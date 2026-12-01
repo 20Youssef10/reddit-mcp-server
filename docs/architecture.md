@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **implemented** architecture of `reddit-mcp-server` v1.1.0 and records the design decisions and deviations made during implementation. The authoritative requirements source is [research-and-plan.md](research-and-plan.md); this file reflects what was actually built. Both transports are implemented: local stdio (the default) and the Stage 6 stateless Streamable HTTP / OAuth 2.1 resource server, documented in [Stage 6](#stage-6--remote-http-transport-implemented) below and verified against the installed SDK in [stage6-spike.md](stage6-spike.md).
+This document describes the **implemented** architecture of `reddit-mcp-server` v1.1.2 and records the design decisions and deviations made during implementation. The authoritative requirements source is [research-and-plan.md](research-and-plan.md); this file reflects what was actually built. Both transports are implemented: local stdio (the default) and the Stage 6 stateless Streamable HTTP / OAuth 2.1 resource server, documented in [Stage 6](#stage-6--remote-http-transport-implemented) below and verified against the installed SDK in [stage6-spike.md](stage6-spike.md).
 
 ## Layered view
 

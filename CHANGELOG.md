@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-02
+
+### Security
+- Bumped `cross-spawn` to `^7.1.2` as an explicit runtime dependency, fixing
+  [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
+  (command injection on Windows). Verified locally: `npm audit --audit-level=high`
+  reports 0 vulnerabilities and cross-spawn 7.1.2 is installed.
+
+### Changed
+- Relaxed `engines.node` from `>=22 <23` to `>=22`. CI still pins Node 22 for
+  build parity; local verification also ran successfully on Node 24.
+- From this release, the package is published via GitHub Actions OIDC trusted
+  publishing (`.github/workflows/publish.yml`) with automatic provenance and no
+  npm automation token. The trust configuration
+  (`2ec438c8-db8c-42c9-afbe-a0d6c606664c`) and the GitHub Environment
+  `npm-publish` with required reviewer `20Youssef10` are in place. The earlier
+  1.1.0 bootstrap publish was made from the local CLI and has no provenance.
+- The `v1.1.1` tag was superseded: CI failed on the critical `cross-spawn 7.0.6`
+  advisory, so v1.1.1 was never published. No functionality changed between
+  1.1.0 and 1.1.2 — Stage 6 HTTP/OAuth/multi-user and all 598 tests are unchanged;
+  see [1.1.0](#110---2026-11-23) for that release's detail.
+
 ## [1.1.0] - 2026-11-23
 
 Stage 6 was deferred in the v1.0.0 plan but is **now implemented**. Both transports
@@ -80,12 +102,14 @@ Source for this release: [20Youssef10/reddit-mcp-server](https://github.com/20Yo
   is not" section, an architecture-at-a-glance overview and a Community section
   linking the Contributing, Code of Conduct, Security, Support and Governance
   documents.
-- README npx guidance now names the scoped package
-  `@shinzero/reddit-mcp-server` (npm account `shinzero`) with an explicit
-  **"once published"** note and links the [publishing runbook](docs/publishing.md).
-  Releases use GitHub Actions OIDC trusted publishing — no npm automation token
-  or `NPM_TOKEN` secret is stored. npm setup is still pending; nothing has been
-  published and no npm release is claimed.
+- README npx guidance names the scoped package
+  `@shinzero/reddit-mcp-server` (npm account `shinzero`) and links the
+  [publishing runbook](docs/publishing.md). At the time of 1.1.0 the npx note
+  carried an explicit **"once published"** caveat because npm setup was pending;
+  the package has since been published (1.1.0 as a local-CLI bootstrap, no
+  provenance), and the caveat was removed for 1.1.2. Releases from 1.1.2 use
+  GitHub Actions OIDC trusted publishing — no npm automation token or
+  `NPM_TOKEN` secret is stored.
 
 ### Security & operations close-out (Stage 6)
 - **Secret redaction across log surfaces**: pino `REDACTION_PATHS` censor secret fields at the root and at depths 1 and 2, and `redactSecrets()` scrubs the serialized line (including free-form `msg` / `err.message` text). `tests/unit/logger-redaction.test.ts` greps captured stderr for zero occurrences of known secret values rather than only checking a single field. The process-entrypoint fatal path (`main().catch()` in `src/index.ts`) now also passes its final stderr message through `redactSecrets()` with literal env secrets, so redaction is complete on pino paths and that path; the previously tracked residual risk in `docs/architecture.md` is resolved.

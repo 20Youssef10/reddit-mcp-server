@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Practical diagnosis for `reddit-mcp-server` v1.1.0. Every command named here is
+Practical diagnosis for `reddit-mcp-server` v1.1.2. Every command named here is
 a real script in `package.json` (`npm run doctor`, `npm run login`,
 `npm run logout`, `npm run build`, `npm test`, `npm run inspect`); a few
 `curl` / `node dist/cli.js …` invocations are generic shell or CLI-subcommand

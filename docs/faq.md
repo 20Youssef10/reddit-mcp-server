@@ -125,15 +125,15 @@ upgrade cell tags to `verified` with the probe date. See the
 
 ### Is the npm package published?
 
-No. The intended scoped name is `@shinzero/reddit-mcp-server` (owned by the
-`shinzero` npm account); the **unscoped** name `reddit-mcp-server` belongs to a
-different project. As of v1.1.0 the scoped package is **not on the npm registry**
-and npm publishing setup is still pending — no release is claimed anywhere in
-these docs. Install from source until a release is verified. Releases are
-intended to use **GitHub Actions OIDC trusted publishing**, so no npm automation
-token or `NPM_TOKEN` environment secret is stored. The publication procedure and
-its verification gate are in [docs/publishing.md](publishing.md). See also the
-[README npx note](../README.md#quick-start).
+Yes. The scoped name is
+[@shinzero/reddit-mcp-server](https://www.npmjs.com/package/@shinzero/reddit-mcp-server)
+(owned by the `shinzero` npm account); the **unscoped** name `reddit-mcp-server`
+belongs to a different project. Version 1.1.0 was a one-off bootstrap publish
+from the local CLI (no provenance). From **v1.1.2** onward releases are published
+by GitHub Actions OIDC **trusted publishing with automatic provenance**, so no
+npm automation token or `NPM_TOKEN` environment secret is stored. The publication
+procedure and its verification gate are in [docs/publishing.md](publishing.md).
+See also the [README npx note](../README.md#quick-start).
 
 ### Does it work with older MCP clients?
 

@@ -1,25 +1,28 @@
 # Publishing to npm — Operator Runbook (OIDC trusted publishing)
 
-> **STATUS: NOTHING HAS BEEN PUBLISHED YET.**
-> This repository is *publish-ready* only. As of this writing
-> `@shinzero/reddit-mcp-server@1.1.0` does **not** exist on the npm registry
-> (`https://registry.npmjs.org/%40shinzero%2Freddit-mcp-server` returns 404).
-> Do not claim an npm release in user-facing docs or support answers until the
-> verification steps in [Verify the release](#verify-the-release) pass.
+> **STATUS: PUBLISHED.** `@shinzero/reddit-mcp-server@1.1.0` was published as a
+> one-off bootstrap from the local CLI (**no provenance**). From **v1.1.2**
+> onward, releases are published by `.github/workflows/publish.yml` using GitHub
+> Actions OIDC trusted publishing with **automatic provenance** — no npm token.
+> See the package on
+> [npm](https://www.npmjs.com/package/@shinzero/reddit-mcp-server), and verify
+> each release with [Verify the release](#verify-the-release).
 
 ## Identity (fixed facts)
 
 | Field | Value |
 | --- | --- |
 | Package name | `@shinzero/reddit-mcp-server` |
-| Version | `1.1.0` |
+| Version | `1.1.2` (current); `1.1.0` (bootstrap publish) |
 | npm account / scope owner | `shinzero` |
 | GitHub repository | `20Youssef10/reddit-mcp-server` (public) |
 | Workflow that publishes | `.github/workflows/publish.yml` (filename `publish.yml`) |
-| Protected Environment | `npm-publish` |
+| Protected Environment | `npm-publish` (required reviewer `20Youssef10`) |
+| Trusted publisher id | `2ec438c8-db8c-42c9-afbe-a0d6c606664c` |
+| Allowed actions | `publish` + `stage publish` |
 | Authentication | **npm OIDC trusted publishing — no npm token, no `NPM_TOKEN` secret** |
 | Access | public (`publishConfig.access`, plus explicit `--access public`) |
-| Provenance | automatic for OIDC publishes from a public repo (`publishConfig.provenance: true` retained) |
+| Provenance | automatic for v1.1.2+ OIDC publishes from a public repo (`publishConfig.provenance: true` retained); the 1.1.0 bootstrap publish has none |
 | Bin names (intentionally unscoped) | `reddit-mcp-server`, `reddit-mcp-cli` |
 
 The **unscoped** name `reddit-mcp-server` is already taken on npm by a different
@@ -53,11 +56,14 @@ is kept as a declarative reminder and harmless redundancy.
 4. **GitHub Environment** named exactly `npm-publish`, with **required
    reviewers** (at least one maintainer who is not the releaser). The trusted
    publisher configuration must use this exact environment name — case matters.
+   Created with required reviewer `20Youssef10`.
 5. **Green CI** on `main`; branch protection should require the
    `CI / Verify (…)` check. No publish step exists in `ci.yml` and none may be
    added.
 6. **Timing:** a new trusted publisher configuration must achieve its first
-   successful publish **within 2 days** of creation (below).
+   successful publish **within 2 days** of creation (below). The current trust
+   configuration was created for the v1.1.2 release; its validation window
+   closes at roughly **2026-12-03**, and the first OIDC publish is v1.1.2.
 
 ## Configure the trusted publisher (CLI — works before the first publish)
 
@@ -93,6 +99,14 @@ with:
 npm trust list @shinzero/reddit-mcp-server
 ```
 
+**Current state — done.** The trusted publisher already exists; do not recreate
+it unless a field must change. Verified configuration: id
+`2ec438c8-db8c-42c9-afbe-a0d6c606664c`, GitHub `20Youssef10/reddit-mcp-server`,
+workflow `publish.yml`, environment `npm-publish`, permissions **publish +
+stage publish**. The GitHub Environment `npm-publish` exists with required
+reviewer `20Youssef10`. Confirm at any time with
+`npm trust list @shinzero/reddit-mcp-server`.
+
 ### The npmjs.com UI path (for a package that already exists)
 
 After the first publish, trusted publishers can also be managed at
@@ -110,19 +124,21 @@ successful publish within 2 days**. That first publish validates the
 configuration and binds it to the repository's immutable identity. If it is not
 used in time, the configuration expires and becomes unusable and uneditable;
 delete it and create a new one (which starts a fresh 2-day window). Do not
-create the trust configuration weeks before a planned release.
+create the trust configuration weeks before a planned release. The active
+configuration was created for v1.1.2 and its window closes around
+**2026-12-03**; v1.1.2 is intended to be the first publish through it.
 
 ## Toolchain requirement (why the publish job upgrades npm)
 
 npm trusted publishing requires **npm CLI >= 11.5.1 and Node >= 22.14.0**.
-`ci.yml` (and this project's `engines.node`) pins Node 22, whose bundled npm is
-10.x — too old. In `publish.yml` we therefore keep `node-version: '22'` for
-build parity with the CI job that verified the commit, and immediately run
-`npm install -g npm@11`, then assert both versions before any registry
-operation. This keeps the published artifact built on the same runtime CI
-verified while satisfying npm's CLI floor; choosing Node 24 instead (npm's
-generic docs example) would break that runtime parity and conflict with
-`engines.node`.
+`ci.yml` pins Node 22, whose bundled npm is 10.x — too old. In `publish.yml` we
+therefore keep `node-version: '22'` for build parity with the CI job that
+verified the commit, and immediately run `npm install -g npm@11`, then assert
+both versions before any registry operation. This keeps the published artifact
+built on the same runtime CI verified while satisfying npm's CLI floor.
+`engines.node` was relaxed from `>=22 <23` to `>=22` in v1.1.2, so Node 24 is a
+supported runtime and was used for local verification; it is simply not the
+runtime chosen for the publish job, to preserve CI build parity.
 
 The npm major is deliberately pinned to **11** rather than using `npm@latest`:
 at the time of writing `npm@latest` resolves to npm 12.2.3, whose engines are
@@ -135,7 +151,7 @@ toolchain assertions in the workflow fail closed.
 
 The shorthand is "tag `v*` → publish", but there are two distinct stages:
 
-1. **Push a `v*` tag** (e.g. `v1.1.0`) from a green `main` commit.
+1. **Push a `v*` tag** (e.g. `v1.1.2`) from a green `main` commit.
    `ci.yml` runs the job `Verify (lint, typecheck, build, test, conformance)`
    and, on the tag, `Release artifacts (tag push)` (tarball + `SHA256SUMS`).
    No registry write happens here.
@@ -151,7 +167,7 @@ The publish job runs these steps in order — each is a gate:
 | 1 | **Verify CI passed for the tagged commit** | Fail closed: `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` with `checks: read`; requires every GitHub Actions check run named `Verify (` to be `success`. `MISSING`/`pending`/`failure`/mixed aborts before any install. |
 | 2 | `actions/checkout` | Checks out the release tag / exact commit. |
 | 3 | `actions/setup-node` (Node 22, registry URL, no package-manager cache) | Runtime parity with CI; cold cache for a release build. |
-| 4 | **Ensure OIDC trusted-publishing toolchain** | `npm install -g npm@latest`; asserts Node >= 22.14.0 and npm >= 11.5.1. |
+| 4 | **Ensure OIDC trusted-publishing toolchain** | `npm install -g npm@11`; asserts Node >= 22.14.0 and npm >= 11.5.1. |
 | 5 | `npm ci` | Clean, lockfile-exact install. |
 | 6 | `npm audit signatures` | Rejects dependencies with invalid/missing registry signatures. |
 | 7 | `npm run build:clean` | Removes stale `dist/**`, rebuilds from the release commit. |
@@ -176,11 +192,11 @@ After the `Publish to npm` workflow succeeds:
 # 1. Package and dist-tag exist at the intended version.
 npm view @shinzero/reddit-mcp-server dist-tags
 npm view @shinzero/reddit-mcp-server version
-# expected: { latest: '1.1.0' }  and  1.1.0
+# expected for the v1.1.2 release: { latest: '1.1.2' }  and  1.1.2
 
 # 2. Inspect exactly what ships (works before publish too).
 npm pack --dry-run
-# expected tarball name: shinzero-reddit-mcp-server-1.1.0.tgz
+# expected tarball name: shinzero-reddit-mcp-server-1.1.2.tgz
 # expected contents: dist/**, README.md, LICENSE, CHANGELOG.md, package.json only
 # .env.example, src/**, tests/**, scripts/** and workflow files must NOT appear.
 
@@ -193,7 +209,8 @@ npm trust list @shinzero/reddit-mcp-server
 
 On <https://www.npmjs.com/package/@shinzero/reddit-mcp-server> confirm the
 provenance badge links to the correct GitHub repository and workflow run, and
-that version `1.1.0` is listed with the expected publish date. If any check
+that version `1.1.2` is listed with the expected publish date. (The 1.1.0
+bootstrap publish has no provenance badge — that is expected.) If any check
 fails, treat the release as **not verified** and escalate before announcing it.
 
 ## Revoke stale tokens / reconfigure the trusted publisher
@@ -235,7 +252,7 @@ version, and removals break lockfiles and mirrors.
    approval):
 
    ```bash
-   npm deprecate @shinzero/reddit-mcp-server@1.1.0 "Do not use — replaced by 1.1.1 due to <reason>"
+   npm deprecate @shinzero/reddit-mcp-server@1.1.2 "Do not use — replaced by 1.1.3 due to <reason>"
    ```
 
 2. **Use with extreme care — unpublish:** `npm unpublish` is heavily restricted
@@ -247,18 +264,27 @@ version, and removals break lockfiles and mirrors.
 Registry rollback actions require the same two-person approval as a publish and
 must be recorded in the release record.
 
-## Manual prerequisites still outstanding
+## Manual prerequisites — status
 
-Nothing has been published. The human owner must:
+**Done**
 
-- [ ] Be logged into npm as `shinzero` locally, then run the one-time
-      `npm trust github … --file publish.yml --repo 20Youssef10/reddit-mcp-server
-      --environment npm-publish --allow-publish` command (verify with
-      `npm trust list @shinzero/reddit-mcp-server`).
-- [ ] Create the GitHub Environment `npm-publish` with required reviewers if it
-      does not already exist. **No `NPM_TOKEN` secret is needed** — remove one if
-      it was created under the old plan.
-- [ ] Confirm the repo is public, `repository.url` matches, and `publish.yml`
-      is committed before creating the trust configuration.
-- [ ] Cut a green `v1.1.0` tag, publish the GitHub Release, and complete the
-      first publish **within 2 days** of creating the trust configuration.
+- [x] Bootstrap publish of `1.1.0` from the local CLI (no provenance).
+- [x] Trusted publisher configured: id `2ec438c8-db8c-42c9-afbe-a0d6c606664c`,
+      GitHub `20Youssef10/reddit-mcp-server`, workflow `publish.yml`,
+      environment `npm-publish`, permissions **publish + stage publish**.
+      Verify with `npm trust list @shinzero/reddit-mcp-server`.
+- [x] GitHub Environment `npm-publish` created with required reviewer
+      `20Youssef10`. **No `NPM_TOKEN` secret is needed** — remove one if it was
+      created under the old plan.
+- [x] Repository is public, `repository.url` matches, and `publish.yml` is
+      committed (the trust configuration was created against them).
+
+**Pending for v1.1.2**
+
+- [ ] Cut a green `v1.1.2` tag and publish the GitHub Release so `publish.yml`
+      performs the **first OIDC publish** with automatic provenance, completing
+      the 2-day validation window that closes around **2026-12-03**.
+- [ ] Run [Verify the release](#verify-the-release), including the provenance
+      badge check, before announcing the release.
+- [ ] Optional hardening: enable "Require two-factor authentication and
+      disallow tokens" in the package's npm publishing-access settings.
