@@ -284,11 +284,11 @@ must be recorded in the release record.
 - [x] Cut a green `v1.1.2` tag and published the GitHub Release; `publish.yml`
       performed the first OIDC publish with automatic provenance.
 
-**Pending for v1.1.3**
+**Done for v1.1.3**
 
-- [ ] Cut a green `v1.1.3` tag and publish the GitHub Release so `publish.yml`
-      publishes the dependency-security refresh.
-- [ ] Run [Verify the release](#verify-the-release), including the provenance
-      badge check, before announcing the release.
+- [x] Cut a green `v1.1.3` tag and published the GitHub Release; `publish.yml`
+      published the dependency-security refresh with automatic provenance.
+- [x] Ran [Verify the release](#verify-the-release): `latest` is `1.1.3`, the
+      tarball is available, and the provenance attestation resolves.
 - [ ] Optional hardening: enable "Require two-factor authentication and
       disallow tokens" in the package's npm publishing-access settings.
