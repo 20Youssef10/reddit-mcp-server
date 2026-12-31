@@ -13,7 +13,7 @@
 | Field | Value |
 | --- | --- |
 | Package name | `@shinzero/reddit-mcp-server` |
-| Version | `1.1.2` (current); `1.1.0` (bootstrap publish) |
+| Version | `1.1.3` (current); `1.1.2` (first OIDC publish); `1.1.0` (bootstrap publish) |
 | npm account / scope owner | `shinzero` |
 | GitHub repository | `20Youssef10/reddit-mcp-server` (public) |
 | Workflow that publishes | `.github/workflows/publish.yml` (filename `publish.yml`) |
@@ -192,11 +192,11 @@ After the `Publish to npm` workflow succeeds:
 # 1. Package and dist-tag exist at the intended version.
 npm view @shinzero/reddit-mcp-server dist-tags
 npm view @shinzero/reddit-mcp-server version
-# expected for the v1.1.2 release: { latest: '1.1.2' }  and  1.1.2
+# expected for the v1.1.3 release: { latest: '1.1.3' }  and  1.1.3
 
 # 2. Inspect exactly what ships (works before publish too).
 npm pack --dry-run
-# expected tarball name: shinzero-reddit-mcp-server-1.1.2.tgz
+# expected tarball name: shinzero-reddit-mcp-server-1.1.3.tgz
 # expected contents: dist/**, README.md, LICENSE, CHANGELOG.md, package.json only
 # .env.example, src/**, tests/**, scripts/** and workflow files must NOT appear.
 
@@ -209,7 +209,7 @@ npm trust list @shinzero/reddit-mcp-server
 
 On <https://www.npmjs.com/package/@shinzero/reddit-mcp-server> confirm the
 provenance badge links to the correct GitHub repository and workflow run, and
-that version `1.1.2` is listed with the expected publish date. (The 1.1.0
+that version `1.1.3` is listed with the expected publish date. (The 1.1.0
 bootstrap publish has no provenance badge — that is expected.) If any check
 fails, treat the release as **not verified** and escalate before announcing it.
 
@@ -279,11 +279,15 @@ must be recorded in the release record.
 - [x] Repository is public, `repository.url` matches, and `publish.yml` is
       committed (the trust configuration was created against them).
 
-**Pending for v1.1.2**
+**Done for v1.1.2**
 
-- [ ] Cut a green `v1.1.2` tag and publish the GitHub Release so `publish.yml`
-      performs the **first OIDC publish** with automatic provenance, completing
-      the 2-day validation window that closes around **2026-12-03**.
+- [x] Cut a green `v1.1.2` tag and published the GitHub Release; `publish.yml`
+      performed the first OIDC publish with automatic provenance.
+
+**Pending for v1.1.3**
+
+- [ ] Cut a green `v1.1.3` tag and publish the GitHub Release so `publish.yml`
+      publishes the dependency-security refresh.
 - [ ] Run [Verify the release](#verify-the-release), including the provenance
       badge check, before announcing the release.
 - [ ] Optional hardening: enable "Require two-factor authentication and

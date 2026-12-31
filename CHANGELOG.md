@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-31
+
+### Security
+- Refreshed transitive dependencies in `package-lock.json` to clear the
+  scheduled CI failure at `npm audit --audit-level=high`:
+  - `ws` 8.23.0 → 8.23.4 (high) — memory-exhaustion and frame-parsing DoS
+    advisories (`GHSA-rx28-c24h-x234`, `GHSA-w7p6-25gg-jppr`,
+    `GHSA-8862-65x6-997w`, `GHSA-25qv-j4h4-x525`).
+  - `minimatch` 11.0.9 → 11.0.31 and `@isaacs/nonrecursive-glob-match`
+    1.1.0 → 1.1.14 (moderate) — cache-poisoning, CPU-DoS and memory-retention
+    advisories; `brace-expansion` 5.0.13 → 5.1.6.
+  - `hono` 4.13.20 → 4.13.28 (low) — AWS Lambda adapter `Host` header path
+    confusion (`GHSA-fchq-xxfc-3c5m`).
+- `npm audit --audit-level=high` now reports 0 vulnerabilities.
+
+### Fixed
+- The scheduled `CI` workflow failed on 2026-12-31 in
+  `Verify (…) → Audit dependencies` due to a newly published `ws` advisory;
+  the lockfile refresh restores green CI. No source code changed.
+
 ## [1.1.2] - 2026-12-02
 
 ### Security

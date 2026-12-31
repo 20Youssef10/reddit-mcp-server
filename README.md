@@ -64,7 +64,7 @@ by a different project. This project's scoped name is
 repository remains [20Youssef10/reddit-mcp-server](https://github.com/20Youssef10/reddit-mcp-server)):
 
 ```bash
-npx -y @shinzero/reddit-mcp-server    # runs the latest published version; pin e.g. @1.1.2 to fix it
+npx -y @shinzero/reddit-mcp-server    # runs the latest published version; pin e.g. @1.1.3 to fix it
 ```
 
 The scoped package is published on npm as

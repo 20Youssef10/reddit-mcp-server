@@ -1,6 +1,6 @@
 # Documentation index
 
-This is the reading guide for `reddit-mcp-server` v1.1.2. Every document in this
+This is the reading guide for `reddit-mcp-server` v1.1.3. Every document in this
 repository is listed below, including this [index](index.md). Start with the
 group that matches what you are trying to do; follow the links for depth.
 
